@@ -54,6 +54,9 @@ test_lab/*.bin
 test_lab/*.html
 
 # Media and packet capture caches
+/cache/
+/media/
+/ctdozlite.lock
 stickers_cache/
 dump/
 qr.png

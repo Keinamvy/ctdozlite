@@ -5,6 +5,28 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-01
+
+### Thay đổi
+
+- Tái cấu trúc phần lớn ứng dụng. Các mô-đun GUI, TUI, xử lý tin nhắn, worker, đồng bộ lịch sử, tài khoản và lưu trữ đều được chỉnh sửa đáng kể.
+- Sync V2 tái sử dụng module WASM đã biên dịch giữa các batch. Sync V1 phân biệt trạng thái điện thoại với lỗi đồng bộ. App giữ thêm URL ảnh gốc khi dữ liệu đồng bộ cung cấp.
+- Trên Windows, mở lại cửa sổ đang chạy khi dùng cùng thư mục dữ liệu và ẩn thanh cửa sổ bị sót khi thu xuống khay ([PR #228](https://github.com/ctdoteam1110/ctdozlite/pull/228)).
+
+### Sửa lỗi
+
+- Bắt buộc SHA-256 hợp lệ và khớp trước khi cài cập nhật ([#232](https://github.com/ctdoteam1110/ctdozlite/issues/232)).
+- REST/MCP qua HTTP yêu cầu `CTDOZLITE_API_TOKEN` khi khởi động. Client gửi token qua header `Authorization: Bearer <token>`.
+- Báo lỗi nếu xóa tài khoản lưu không hoàn tất, giữ dữ liệu nguồn khi sao chép thư mục lưu trữ thất bại và tránh ghi đè khi tải file đính kèm trùng tên.
+- Khôi phục tin hẹn giờ bị kẹt ở trạng thái đang gửi để người dùng kiểm tra. REST/MCP động chọn cơ sở dữ liệu theo tài khoản của phiên hiện tại.
+
+### Giới hạn còn lại
+
+- Ảnh cũ có thể không hiển thị nếu các URL đã lưu trả HTTP `404`. Chưa xác nhận phục hồi ảnh đầy đủ như Zalo PC.
+- Chờ các lượt tải đang chạy kết thúc trước khi đổi thư mục lưu trữ. Tải file đính kèm lớn vẫn có thể dùng nhiều RAM.
+
+Cảm ơn [@Trinity030-dev](https://github.com/Trinity030-dev) vì các báo cáo chi tiết về cập nhật, lưu trữ, tải tệp và cách ly tài khoản.
+
 ## [0.1.4] - 2026-11-28
 
 ### Added (Tính năng mới & Đóng góp cộng đồng)

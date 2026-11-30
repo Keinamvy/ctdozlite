@@ -436,6 +436,7 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: release_assets
@@ -484,29 +485,23 @@ jobs:
           PY
           cat SHA256SUMS.txt
           cat latest.json
-      # Install instructions live in docs/CAI_DAT.md. The release body includes
-      # concise Vietnamese highlights so the in-app GitHub Releases API updater
-      # renders exact bug fixes and feature updates directly inside ctdozlite.
+      - name: Prepare release notes from CHANGELOG
+        run: |
+          set -euo pipefail
+          {
+            printf '%s\n\n' 'Xem [hướng dẫn cài đặt](https://github.com/ctdoteam1110/ctdozlite/blob/main/docs/CAI_DAT.md) và [tính năng & giới hạn](https://github.com/ctdoteam1110/ctdozlite/blob/main/docs/TINH_NANG.md).'
+            awk -v version="$VERSION" '
+              index($0, "## [" version "] - ") == 1 { found = 1; next }
+              found && /^## / { exit }
+              found { print }
+              END { if (!found) exit 1 }
+            ' CHANGELOG.md
+          } > release-notes.md
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag_name }}
-          name: ctdozlite ${{ needs.prepare.outputs.tag_name }} — Khóa ứng dụng PIN4, Quản lý bộ nhớ, Windows Tray (#213), Media Sizing (#192), Thả tim nhanh & @Mention (#174)
+          name: ctdozlite ${{ needs.prepare.outputs.tag_name }}
           files: release_assets/*
           generate_release_notes: true
-          body: |
-            > **Hướng dẫn cài đặt:** [docs/CAI_DAT.md](https://github.com/ctdoteam1110/ctdozlite/blob/main/docs/CAI_DAT.md) · **Tính năng & giới hạn:** [docs/TINH_NANG.md](https://github.com/ctdoteam1110/ctdozlite/blob/main/docs/TINH_NANG.md) · **Trang chủ:** https://ctdozlite.ctdo.net/
-            >
-            > Chọn đúng gói trong mục **Assets** bên dưới cho hệ điều hành của bạn (hỗ trợ Linux `.deb`/`.rpm`/`.AppImage`/`.tar.gz`, Windows `.exe`, và macOS `.dmg` cho cả **Apple Silicon M1/M2/M3/M4 `arm64`**, **Mac Intel `x86_64`** & **Universal**).
-
-            ### ✨ Tính năng mới & Đóng góp cộng đồng trong ${{ needs.prepare.outputs.tag_name }}
-            - **Khóa ứng dụng bằng mã PIN 4 số (App Lock) ([#110](https://github.com/ctdoteam1110/ctdozlite/issues/110), [#211](https://github.com/ctdoteam1110/ctdozlite/issues/211)):** Bổ sung màn hình khóa PIN 4 số (`Ctrl+L`), modal thiết lập nhanh, tự khóa khi rảnh/ngủ máy, ẩn nội dung thông báo khi khóa, cách ly cuộc gọi đến và sửa con trỏ nhập nhanh 4 ô PIN.
-            - **Trình quản lý bộ nhớ 3 tầng (Storage Manager):** Quét và tách dung lượng dữ liệu gốc, media, bộ đệm và tệp hệ thống; hỗ trợ dọn dẹp an toàn và di chuyển thư mục lưu trữ (`relocate_storage_root`), đồng thời chuyển toàn bộ bộ kiểm thử vào `tests/`.
-            - **Windows Close-to-Tray ([PR #213](https://github.com/ctdoteam1110/ctdozlite/pull/213)):** Cho phép đóng cửa sổ thu gọn xuống khay hệ thống Windows kèm thông báo tray ẩn nội dung khi khóa và sửa lưu `app_settings.json` trước khi đăng nhập.
-            - **Nút thả tim nhanh (`❤️`) & `@mention` UTF-16 ([PR #174](https://github.com/ctdoteam1110/ctdozlite/pull/174)):** Thêm nút thả tim trực tiếp trên thanh hover tin nhắn, tô sáng chính xác `@mention` theo `pos`/`len` UTF-16 kèm kiểm tra ranh giới từ và fallback 5 từ tiếng Việt.
-            - **Single-Instance GUI theo thư mục dữ liệu ([PR #182](https://github.com/ctdoteam1110/ctdozlite/pull/182)):** Chặn mở trùng cửa sổ GUI trên Linux/macOS và tự bật lại cửa sổ đang chạy.
-
-            ### 🐛 Sửa lỗi & Ổn định đa nền tảng
-            - **Giữ kích thước & tỷ lệ media + Vanish Tombstone ([PR #192](https://github.com/ctdoteam1110/ctdozlite/pull/192)):** Lưu `media_size` vào SQLite, giữ đúng tỷ lệ ảnh/video/sticker/link tránh nhảy thanh cuộn và gia cố `VANISH_TOMBSTONE_JSON`.
-            - **Tương thích Linux Wayland & macOS ([PR #207](https://github.com/ctdoteam1110/ctdozlite/pull/207), [PR #208](https://github.com/ctdoteam1110/ctdozlite/pull/208)):** Thoát sạch khi đóng cửa sổ trên Wayland và chỉ bật corner popup tùy chỉnh trên Windows để Linux/macOS dùng thông báo gốc OS.
-            - **Khắc phục deadlock, flicker & hiển thị ([#156](https://github.com/ctdoteam1110/ctdozlite/issues/156), [#203](https://github.com/ctdoteam1110/ctdozlite/issues/203), [#205](https://github.com/ctdoteam1110/ctdozlite/issues/205), [#206](https://github.com/ctdoteam1110/ctdozlite/issues/206)):** Sửa deadlock double-click reply, menu chuột phải, nhấp nháy cuộn & texture thrash; chuẩn hóa tỷ lệ ảnh + tác giả Feed, nhãn trích dẫn media, mute ID nhóm, FFmpeg Windows & texture video cuộc gọi.
+          body_path: release-notes.md
