@@ -66,6 +66,22 @@ pub const CMD_SYNC_MOBILE_WAKE_UP: u16 = 592;
 
 static WS_OUTBOUND_TX: std::sync::Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>> =
     std::sync::Mutex::new(None);
+static WS_ACTIVE_AUTHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// True while the active account's `zpw_ws` WebSocket is connected and authenticated.
+pub fn is_connected() -> bool {
+    WS_ACTIVE_AUTHED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+struct ActiveConnGuard(bool);
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
 
 /// Send a raw encoded frame over the active `zpw_ws` WebSocket if connected.
 pub fn send_ws_frame(cmd: u16, sub_cmd: u8, version: u8, data: Option<&Value>) -> bool {
@@ -395,13 +411,68 @@ fn queues_from_auth(auth: &Value) -> Vec<(u16, u8)> {
     out
 }
 
-fn pull_frame(cmd: u16, sub_cmd: u8, req_id: &str) -> Vec<u8> {
-    let data = json!({
-        "first": true,
-        "reqId": req_id,
-        "lastId": 1,
-        "preIds": [],
-    });
+/// Extract the latest queue cursor (`lastActionId`, `queueStatus.<q>.lastId`, or max `controls[].actionId`)
+/// from a decrypted WebSocket pull/push payload so reconnects do not replay old events from `lastId: 1`.
+pub fn extract_queue_cursor(cmd: u16, sub_cmd: u8, payload: &Value) -> Option<Value> {
+    let qkey = format!("{cmd}_{sub_cmd}");
+    if let Some(v) = payload
+        .pointer("/data/lastActionId")
+        .or_else(|| payload.pointer(&format!("/data/queueStatus/{qkey}/lastId")))
+    {
+        let valid = match v {
+            Value::Number(n) => n.as_i64().unwrap_or(0) > 1,
+            Value::String(s) => !s.is_empty() && s != "0" && s != "1",
+            _ => false,
+        };
+        if valid {
+            return Some(v.clone());
+        }
+    }
+    let controls = payload.pointer("/data/controls").and_then(Value::as_array)?;
+    let mut best: Option<(u64, String)> = None;
+    for item in controls {
+        let Some(raw) = item.get("actionId") else {
+            continue;
+        };
+        let (num, text) = match raw {
+            Value::String(s) => (s.parse::<u64>().ok()?, s.clone()),
+            Value::Number(n) => {
+                let u = n.as_u64()?;
+                (u, u.to_string())
+            }
+            _ => continue,
+        };
+        if best.as_ref().is_none_or(|(b, _)| num > *b) {
+            best = Some((num, text));
+        }
+    }
+    best.map(|(_, s)| Value::String(s))
+}
+
+/// Build an initial or resumed WebSocket queue pull frame.
+///
+/// Uses `first: true, lastId: 1` when no cursor has been observed yet, and resumes from
+/// `cursor` (`first: false`) on subsequent reconnects so stale control events are not replayed.
+pub fn pull_frame_with_cursor(
+    cmd: u16,
+    sub_cmd: u8,
+    req_id: &str,
+    cursor: Option<&Value>,
+) -> Vec<u8> {
+    let data = match cursor {
+        Some(last_id) => json!({
+            "first": false,
+            "reqId": req_id,
+            "lastId": last_id,
+            "preIds": [],
+        }),
+        None => json!({
+            "first": true,
+            "reqId": req_id,
+            "lastId": 1,
+            "preIds": [],
+        }),
+    };
     encode_frame(cmd, sub_cmd, 1, Some(&data))
 }
 
@@ -448,8 +519,11 @@ fn spawn_with_role(sess: Session, role: SocketRole) -> mpsc::UnboundedReceiver<W
     tokio::spawn(async move {
         let mut backoff = 2u64;
         let mut endpoint_idx = 0usize;
+        // Task-owned cursor table (single-writer, no lock) preserved across reconnects.
+        let mut queue_cursors: std::collections::HashMap<(u16, u8), Value> =
+            std::collections::HashMap::new();
         loop {
-            match run_once(&sess, &tx, endpoint_idx, role).await {
+            match run_once(&sess, &tx, endpoint_idx, role, &mut queue_cursors).await {
                 Ok(reason) => trace(format!("closed: {reason}")),
                 Err(e) => trace(format!("error: {e:#}")),
             }
@@ -473,6 +547,7 @@ async fn run_once(
     tx: &mpsc::UnboundedSender<WsEvent>,
     endpoint_idx: usize,
     role: SocketRole,
+    queue_cursors: &mut std::collections::HashMap<(u16, u8), Value>,
 ) -> Result<String> {
     let url = build_url(sess, endpoint_idx);
     trace(format!("connect {url}"));
@@ -516,6 +591,7 @@ async fn run_once(
     // A passive socket keeps its sender private: `_out_tx` stays alive so `out_rx`
     // simply never yields, and the global outbound slot keeps pointing at the active socket.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let _conn_guard = ActiveConnGuard(role == SocketRole::Active);
     let _out_tx = match role {
         SocketRole::Active => {
             if let Ok(mut g) = WS_OUTBOUND_TX.lock() {
@@ -601,12 +677,19 @@ async fn run_once(
                         return Err(anyhow!("auth rejected: {text}"));
                     }
                     authed = true;
+                    if role == SocketRole::Active {
+                        WS_ACTIVE_AUTHED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let _ = tx.send(WsEvent { cmd, sub_cmd, version, payload: auth.clone() });
 
                     for (qcmd, qsub) in queues_from_auth(&auth) {
                         let id = format!("req_{req_id}");
                         req_id += 1;
-                        ws.send(Message::Binary(pull_frame(qcmd, qsub, &id).into())).await?;
+                        let cursor = queue_cursors.get(&(qcmd, qsub));
+                        ws.send(Message::Binary(
+                            pull_frame_with_cursor(qcmd, qsub, &id, cursor).into(),
+                        ))
+                        .await?;
                         trace(format!("-> pull {qcmd}_{qsub} {id}"));
                     }
                     for queued in pending_outbound.drain(..) {
@@ -627,6 +710,9 @@ async fn run_once(
                         None => envelope.clone(),
                     }
                 };
+                if let Some(cursor) = extract_queue_cursor(cmd, sub_cmd, &payload) {
+                    queue_cursors.insert((cmd, sub_cmd), cursor);
+                }
                 if cmd == CMD_HAS_MSG {
                     if let (Some(qid), Some(ids)) = (
                         payload.pointer("/data/queueId").cloned(),

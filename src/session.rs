@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::crypto;
 
-pub const ZPW_VER: &str = "694";
+pub const ZPW_VER: &str = "697";
 pub const ZPW_TYPE: &str = "30";
 pub const CONFIG_DOMAIN: &str = "zaloapp.com";
 

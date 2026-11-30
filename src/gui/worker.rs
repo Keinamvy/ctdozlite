@@ -16,10 +16,75 @@ pub(super) fn session_matches_active(s: &Session) -> bool {
     !uin.is_empty() && uin == crate::account_manager::active_uin()
 }
 
+/// Download, decrypt, and import a single Sync V2 message batch (`batchType == 1`),
+/// releasing `inflight` before computing final completion status.
+async fn process_sync_v2_msg_batch(
+    s: &Session,
+    uin: &str,
+    sync_id: &str,
+    url: &str,
+    is_last: bool,
+    gui_tx: &GuiTx,
+    ctx: &egui::Context,
+    inflight: Option<crate::history_sync::SyncV2InflightGuard>,
+) {
+    let note = "📥 Đang tải và giải mã gói tin nhắn từ điện thoại…".to_string();
+    if !crate::history_sync::is_sync_v2_last_seen() {
+        crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+    }
+    let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
+    ctx.request_repaint();
+
+    crate::logger::log_sync(&format!("batch msg về: sync={} last={}", sync_id, is_last));
+    match crate::history_sync::import_sync_v2_messages_inner(s, url, Some(sync_id), is_last).await {
+        Ok(count) => {
+            let total = crate::history_sync::add_sync_v2_imported_count(count);
+            crate::logger::log_sync(&format!(
+                "msg OK: sync={} count={} total={} last={}",
+                sync_id, count, total, is_last
+            ));
+            if is_last {
+                crate::history_sync::mark_sync_v2_last_seen();
+            }
+            drop(inflight);
+            let all_done = crate::history_sync::is_sync_v2_last_seen()
+                && crate::history_sync::sync_v2_inflight_count() == 0
+                && crate::history_sync::pending_sync_v2_batch_count(sync_id) == 0;
+            let fin = if all_done {
+                format!(
+                    "🎉 Đã giải mã & đồng bộ thành công {total} tin nhắn từ điện thoại vào ứng dụng!"
+                )
+            } else if crate::history_sync::is_sync_v2_last_seen() {
+                format!(
+                    "📥 Đã giải mã {total} tin nhắn (+{count} tin) — đang hoàn tất các gói cuối từ điện thoại…"
+                )
+            } else {
+                format!(
+                    "📥 Đã giải mã {total} tin nhắn (+{count} tin) — đang chờ gói tin tiếp theo từ điện thoại…"
+                )
+            };
+            crate::history_sync::set_last_mobile_sync_status(Some(fin.clone()));
+            if session_matches_active(s) {
+                let _ = gui_tx.send(GuiEvent::StatusUpdate(fin));
+                let updated = crate::chat::load_threads_cache_for(uin);
+                let _ = gui_tx.send(GuiEvent::ThreadsUpdated(updated));
+            }
+        }
+        Err(e) => {
+            drop(inflight);
+            crate::logger::log_sync(&format!("msg FAIL: sync={} err={}", sync_id, e));
+            let err = format!("⚠️ Lỗi giải mã tin nhắn Sync v2 ({sync_id}): {e}");
+            crate::history_sync::set_last_mobile_sync_status(Some(err.clone()));
+            let _ = gui_tx.send(GuiEvent::StatusUpdate(err));
+        }
+    }
+    ctx.request_repaint();
+}
+
 /// Xử lý tuần tự các control event đồng bộ điện thoại (từ WebSocket hoặc `lp_ctl`).
 /// Sắp xếp `SyncV2Batch { batch_type: 2 }` trước `batch_type: 1`, khoá bằng
-/// `sync_v2_batch_lock()`, chống trùng URL giữa WS & `lp_ctl`, và chờ tối đa 8s
-/// nếu `batch_type: 1` tới trước frame metadata một nhịp.
+/// `sync_v2_batch_lock()`, chống trùng URL giữa WS & `lp_ctl`, và xếp hàng
+/// `batch_type: 1` nếu tới trước metadata để giải mã ngay khi metadata về.
 pub(super) async fn handle_mobile_sync_controls(
     mut events: Vec<crate::chat::MobileSyncControlEvent>,
     s: Session,
@@ -141,14 +206,18 @@ pub(super) async fn handle_mobile_sync_controls(
                 is_last,
             } => {
                 if crate::history_sync::active_v2_sync_id().as_deref() != Some(sync_id.as_str()) {
-                    crate::logger::log_sync(&format!(
-                        "bỏ qua + dọn 591 batch cũ: sync={} type={}",
-                        sync_id, batch_type
-                    ));
-                    crate::socket::send_sync_ack_delete(
-                        &sync_id,
-                        crate::socket::SYNC_DISPOSE_OUTDATED,
-                    );
+                    // Send `cmd 591` (OutDated) at most once per stale session; replayed `603_1`
+                    // batches would otherwise flood the socket with duplicate dispose frames.
+                    if crate::history_sync::mark_stale_sync_v2_disposed(&sync_id) {
+                        crate::logger::log_sync(&format!(
+                            "bỏ qua + dọn 591 batch cũ: sync={} type={}",
+                            sync_id, batch_type
+                        ));
+                        crate::socket::send_sync_ack_delete(
+                            &sync_id,
+                            crate::socket::SYNC_DISPOSE_OUTDATED,
+                        );
+                    }
                     continue;
                 }
 
@@ -160,25 +229,9 @@ pub(super) async fn handle_mobile_sync_controls(
                     continue;
                 }
 
-                let _inflight =
-                    (batch_type == 1).then(crate::history_sync::SyncV2InflightGuard::enter);
-
-                if batch_type == 1 && !crate::history_sync::has_sync_v2_session(&sync_id) {
-                    crate::logger::log_sync(&format!(
-                        "batch msg tới sớm: sync={}, chờ metadata tối đa 8s…",
-                        sync_id
-                    ));
-                    for _ in 0..32 {
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                        if crate::history_sync::has_sync_v2_session(&sync_id) {
-                            break;
-                        }
-                    }
-                }
-
-                let _guard = crate::history_sync::sync_v2_batch_lock().lock().await;
                 if batch_type == 2 {
-                    let note = "📥 Đang giải mã thông tin phiên đồng bộ từ iPhone…".to_string();
+                    let _guard = crate::history_sync::sync_v2_batch_lock().lock().await;
+                    let note = "📥 Đang giải mã thông tin phiên đồng bộ từ điện thoại…".to_string();
                     crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
                     let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                     ctx.request_repaint();
@@ -190,9 +243,39 @@ pub(super) async fn handle_mobile_sync_controls(
                                 "meta OK: sync={} session={}",
                                 sync_id, meta.session_id
                             ));
-                            let ok_note = "📲 Đã giải mã thông tin phiên từ iPhone — đang chờ gói tin nhắn…".to_string();
-                            crate::history_sync::set_last_mobile_sync_status(Some(ok_note.clone()));
-                            let _ = gui_tx.send(GuiEvent::StatusUpdate(ok_note));
+                            let pending = crate::history_sync::drain_pending_sync_v2_batches(&sync_id);
+                            if pending.is_empty() {
+                                let ok_note = "📲 Đã giải mã thông tin phiên từ điện thoại — đang chờ gói tin nhắn…".to_string();
+                                crate::history_sync::set_last_mobile_sync_status(Some(ok_note.clone()));
+                                let _ = gui_tx.send(GuiEvent::StatusUpdate(ok_note));
+                            } else {
+                                let pending_len = pending.len();
+                                crate::logger::log_sync(&format!(
+                                    "meta OK -> giải mã {pending_len} batch msg đã xếp hàng: sync={sync_id}"
+                                ));
+                                let mut drain_inflight =
+                                    Some(crate::history_sync::SyncV2InflightGuard::enter());
+                                for (idx, (pending_url, pending_is_last)) in
+                                    pending.into_iter().enumerate()
+                                {
+                                    let tail_guard = if idx + 1 == pending_len {
+                                        drain_inflight.take()
+                                    } else {
+                                        None
+                                    };
+                                    process_sync_v2_msg_batch(
+                                        &s,
+                                        &uin,
+                                        &sync_id,
+                                        &pending_url,
+                                        pending_is_last,
+                                        &gui_tx,
+                                        &ctx,
+                                        tail_guard,
+                                    )
+                                    .await;
+                                }
+                            }
                         }
                         Err(e) => {
                             let err = format!("⚠️ Lỗi giải mã phiên Sync v2 ({sync_id}): {e}");
@@ -203,75 +286,38 @@ pub(super) async fn handle_mobile_sync_controls(
                     }
                     ctx.request_repaint();
                 } else if batch_type == 1 {
+                    let inflight = crate::history_sync::SyncV2InflightGuard::enter();
+                    let _guard = crate::history_sync::sync_v2_batch_lock().lock().await;
                     if !crate::history_sync::has_sync_v2_session(&sync_id) {
-                        let err = format!(
-                            "⚠️ Gói Sync v2 ({sync_id}) tới trước metadata — bỏ qua, chờ batch meta"
+                        let queued = crate::history_sync::enqueue_pending_sync_v2_batch(
+                            &sync_id,
+                            &url,
+                            is_last,
                         );
                         crate::logger::log_sync(&format!(
-                            "batch msg FAIL (no meta): sync={}",
-                            sync_id
+                            "batch msg xếp hàng chờ meta: sync={} queued={} last={}",
+                            sync_id, queued, is_last
                         ));
-                        crate::history_sync::set_last_mobile_sync_status(Some(err.clone()));
-                        let _ = gui_tx.send(GuiEvent::StatusUpdate(err));
+                        let wait_note = format!(
+                            "⏳ Đã nhận {queued} gói tin nhắn từ điện thoại — đang chờ gói khóa phiên (metadata)…"
+                        );
+                        crate::history_sync::set_last_mobile_sync_status(Some(wait_note.clone()));
+                        let _ = gui_tx.send(GuiEvent::StatusUpdate(wait_note));
                         ctx.request_repaint();
+                        drop(inflight);
                         continue;
                     }
-                    let note = "📥 Đang tải và giải mã gói tin nhắn từ iPhone…".to_string();
-                    if !crate::history_sync::is_sync_v2_last_seen() {
-                        crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
-                    }
-                    let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
-                    ctx.request_repaint();
-
-                    crate::logger::log_sync(&format!("batch msg về: sync={} last={}", sync_id, is_last));
-                    match crate::history_sync::import_sync_v2_messages_inner(
+                    process_sync_v2_msg_batch(
                         &s,
+                        &uin,
+                        &sync_id,
                         &url,
-                        Some(&sync_id),
                         is_last,
+                        &gui_tx,
+                        &ctx,
+                        Some(inflight),
                     )
-                    .await
-                    {
-                        Ok(count) => {
-                            let total = crate::history_sync::add_sync_v2_imported_count(count);
-                            crate::logger::log_sync(&format!(
-                                "msg OK: sync={} count={} total={} last={}",
-                                sync_id, count, total, is_last
-                            ));
-                            if is_last {
-                                crate::history_sync::mark_sync_v2_last_seen();
-                            }
-                            drop(_inflight);
-                            let all_done = crate::history_sync::is_sync_v2_last_seen()
-                                && crate::history_sync::sync_v2_inflight_count() == 0;
-                            let fin = if all_done {
-                                format!(
-                                    "🎉 Đã giải mã & đồng bộ thành công {total} tin nhắn từ điện thoại vào ứng dụng!"
-                                )
-                            } else if crate::history_sync::is_sync_v2_last_seen() {
-                                format!(
-                                    "📥 Đã giải mã {total} tin nhắn (+{count} tin) — đang hoàn tất các gói cuối từ iPhone…"
-                                )
-                            } else {
-                                format!(
-                                    "📥 Đã giải mã {total} tin nhắn (+{count} tin) — đang chờ gói tin tiếp theo từ iPhone…"
-                                )
-                            };
-                            crate::history_sync::set_last_mobile_sync_status(Some(fin.clone()));
-                            if session_matches_active(&s) {
-                                let _ = gui_tx.send(GuiEvent::StatusUpdate(fin));
-                                let updated = crate::chat::load_threads_cache_for(&uin);
-                                let _ = gui_tx.send(GuiEvent::ThreadsUpdated(updated));
-                            }
-                        }
-                        Err(e) => {
-                            crate::logger::log_sync(&format!("msg FAIL: sync={} err={}", sync_id, e));
-                            let err = format!("⚠️ Lỗi giải mã tin nhắn Sync v2 ({sync_id}): {e}");
-                            crate::history_sync::set_last_mobile_sync_status(Some(err.clone()));
-                            let _ = gui_tx.send(GuiEvent::StatusUpdate(err));
-                        }
-                    }
-                    ctx.request_repaint();
+                    .await;
                 } else {
                     crate::logger::log_sync(&format!(
                         "batch unknown type: sync={} type={} last={}",
@@ -308,10 +354,33 @@ pub(super) async fn handle_mobile_sync_controls(
                 crate::logger::log_sync(&format!(
                     "phone idle (status=2): sync={sync_id} wakeup_592={woke}"
                 ));
-                let note = "📱 Zalo trên iPhone đang tạm nghỉ (nền) — hãy giữ màn hình Zalo trên iPhone mở để tiếp tục gửi tin nhắn…".to_string();
+                let note = "📱 Zalo trên điện thoại đang tạm nghỉ (nền) — hãy giữ màn hình Zalo trên điện thoại mở để tiếp tục gửi tin nhắn…".to_string();
                 crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                 ctx.request_repaint();
+            }
+            crate::chat::MobileSyncControlEvent::SyncV1Status {
+                pc_name,
+                public_key,
+                status,
+            } => {
+                use crate::chat::MobileSyncV1Status;
+
+                if !crate::history_sync::PHONE_SYNC_V1_REQUESTED
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    || pc_name != s.computer_name
+                    || crate::history_sync::get_sync_public_key().as_deref()
+                        != Some(public_key.as_str())
+                {
+                    continue;
+                }
+                crate::logger::log_sync(&format!("V1 phone status: {status:?}"));
+                if let MobileSyncV1Status::Failed(code) = status {
+                    let note = format!("⚠️ Lỗi đồng bộ V1 từ điện thoại (mã {code})");
+                    crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+                    let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
+                    ctx.request_repaint();
+                }
             }
             crate::chat::MobileSyncControlEvent::SyncV2Error {
                 sync_id,
@@ -325,6 +394,14 @@ pub(super) async fn handle_mobile_sync_controls(
                     crate::logger::log_sync(&format!(
                         "bỏ qua SyncV2Error session cũ: sync={sync_id} err={err} last={is_last}"
                     ));
+                    continue;
+                }
+                // Unscoped V2 errors must not overwrite UI status when
+                // no phone sync is active so they do not overwrite the UI status on reconnect.
+                if sync_id.is_empty()
+                    && !crate::history_sync::PHONE_SYNC_RUNNING
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                {
                     continue;
                 }
                 crate::logger::log_sync(&format!(
@@ -465,6 +542,11 @@ pub enum WorkerCmd {
     FetchStickerImage {
         key: String,
         url: String,
+    },
+    FetchZInstantCard {
+        msg_id: String,
+        url: String,
+        base_card: crate::chat::OaRichCard,
     },
     FetchStickerStore,
     FetchStickerPack {
@@ -1187,14 +1269,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     }
                     let _ = crate::login::get_server_info(&s).await;
                 }
-                // Message poll timer. It used to live in the GUI's update(), which forced a full
-                // repaint every 1.2 s just to fire it. The PollMessages handler skips while a
-                // long-poll is in flight and when logged out.
+                // Message poll timer (HTTP `lp_chat` fallback). Match Zalo PC native behavior:
+                // when the real-time `zpw_ws` WebSocket is connected & authenticated, let WS
+                // carry live/offline pushes instead of hammering HTTP `lp_chat` every 1.2 s.
                 tokio::spawn(async {
                     let mut tick = tokio::time::interval(Duration::from_millis(1200));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     loop {
                         tick.tick().await;
+                        if crate::socket::is_connected() {
+                            continue;
+                        }
                         let known_threads =
                             KNOWN_THREADS.lock().map(|k| k.clone()).unwrap_or_default();
                         if let Some(tx) = WORKER_TX.get() {
@@ -1208,13 +1293,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     if let Ok(port) = port_str.parse::<u16>() {
                         if port > 0 {
                             let s_api = session.clone();
-                            let api_uin = crate::account_manager::active_uin();
-                            let api_db = crate::store::db_path_for_account(&api_uin);
                             tokio::spawn(async move {
                                 let _ = crate::api_mcp::run_local_http_server(
                                     s_api,
                                     port,
-                                    api_db,
+                                    String::new(),
                                 )
                                 .await;
                             });
@@ -1228,6 +1311,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     tokio::spawn(async move {
                         let mut tick = tokio::time::interval(Duration::from_secs(2));
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        let mut recovered_dbs = std::collections::HashSet::<String>::new();
                         loop {
                             tick.tick().await;
                             let cur_uin = crate::account_manager::active_uin();
@@ -1235,6 +1319,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 continue;
                             }
                             let db_path = crate::store::db_path_for_account(&cur_uin);
+                            if recovered_dbs.insert(db_path.clone())
+                                && crate::scheduler::recover_stale_sending_messages(&db_path)
+                                    .unwrap_or(0)
+                                    > 0
+                            {
+                                let _ = gui_tx_sched.send(GuiEvent::ScheduledListUpdated);
+                                ctx_sched.request_repaint();
+                            }
                             let now_ts = crate::login::unix_now() as i64;
                             let due = crate::scheduler::claim_due_scheduled_messages(
                                 &db_path,
@@ -1921,6 +2013,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 let media_decode_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(
                     crate::media_resources::ACTIVE_JOBS,
                 ));
+                let media_fetch_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
                         WorkerCmd::ReadNotificationAuthorization { request_id }
@@ -4089,11 +4182,49 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                             });
                         }
+                        WorkerCmd::FetchZInstantCard {
+                            msg_id,
+                            url,
+                            base_card,
+                        } => {
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let fetched = if crate::chat::is_allowed_zinstant_url(&url) {
+                                    fetch_and_parse_zinstant_card(&url, &base_card).await
+                                } else {
+                                    None
+                                };
+                                if let Some(card) = fetched {
+                                    let uin = crate::account_manager::active_uin();
+                                    let db_path = crate::store::db_path_for_account(&uin);
+                                    let msg_id_db = msg_id.clone();
+                                    let card_db = card.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        if let Ok(store) = crate::store::MessageStore::open(&db_path) {
+                                            let _ = store.update_message_oa_card(&msg_id_db, &card_db);
+                                        }
+                                    })
+                                    .await;
+                                    let _ = gui_tx_clone.send(GuiEvent::ZInstantCardLoaded {
+                                        msg_id,
+                                        card,
+                                    });
+                                } else {
+                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                        key: format!("zinst_{msg_id}"),
+                                        permanent: false,
+                                    });
+                                }
+                                ctx_clone.request_repaint();
+                            });
+                        }
                         WorkerCmd::FetchStickerImage { key, url } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             let decode_sem = media_decode_sem.clone();
+                            let fetch_sem = media_fetch_sem.clone();
                             if key.starts_with("stk_99901_") {
                                 if let Some(sid) = key
                                     .strip_prefix("stk_99901_")
@@ -4122,9 +4253,6 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                             }
                             tokio::spawn(async move {
-                                let Ok(_permit) = decode_sem.acquire_owned().await else {
-                                    return;
-                                };
                                 let cache_dir = if key.starts_with("hd_") {
                                     crate::storage_manager::ensure_media_category_dir(
                                         &crate::account_manager::active_uin(),
@@ -4135,44 +4263,103 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 };
                                 let cache_path = cache_dir.join(format!("{key}.png"));
 
-                                // Bytes come from the disk cache, a local file or the network. They
-                                // used to be decoded once to validate and again to use; now once, on
-                                // the blocking pool so a large photo cannot stall the 2-thread runtime.
-                                let (bytes_opt, from_network) =
+                                let (bytes_opt, from_network, permanent_fail, decode_hint) =
                                     if let Ok(disk_bytes) = std::fs::read(&cache_path) {
-                                        (Some(disk_bytes), false)
+                                        (Some(disk_bytes), false, false, url.clone())
                                     } else if !url.starts_with("http://")
                                         && !url.starts_with("https://")
                                     {
                                         let file_path = url.strip_prefix("local://").unwrap_or(&url);
-                                        (std::fs::read(file_path).ok(), false)
+                                        (std::fs::read(file_path).ok(), false, false, url.clone())
                                     } else {
+                                        let Ok(_fetch_permit) = fetch_sem.acquire_owned().await else {
+                                            return;
+                                        };
                                         let client = { session_clone.lock().await.clone().http };
                                         let fetch_url = crate::store::jxl_to_jpg_url(&url);
-                                        let body = match client
+                                        let photo_preview = key.starts_with("thumb_");
+                                        let log_response = |status: reqwest::StatusCode| {
+                                            if photo_preview {
+                                                crate::logger::log_sync(&format!(
+                                                    "image preview request failed: HTTP {}",
+                                                    status.as_u16()
+                                                ));
+                                            }
+                                        };
+                                        let mut permanent = false;
+                                        let mut hint = fetch_url.clone();
+                                        let mut body = match client
                                             .get(&fetch_url)
+                                            .timeout(std::time::Duration::from_secs(12))
                                             .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                                            .header("Referer", "https://chat.zalo.me/")
                                             .send()
                                             .await
                                         {
+                                            Ok(resp) if resp.status().is_success() => {
+                                                resp.bytes().await.ok()
+                                            }
                                             Ok(resp) => {
-                                                if resp.status().is_success() {
+                                                log_response(resp.status());
+                                                if matches!(resp.status().as_u16(), 403 | 404 | 410) {
+                                                    permanent = true;
+                                                }
+                                                None
+                                            }
+                                            Err(err) => {
+                                                if photo_preview {
+                                                    crate::logger::log_sync(if err.is_timeout() {
+                                                        "image preview request timed out"
+                                                    } else {
+                                                        "image preview request failed before HTTP response"
+                                                    });
+                                                }
+                                                None
+                                            }
+                                        };
+                                        if body.is_none() && fetch_url != url {
+                                            hint = url.clone();
+                                            body = match client
+                                                .get(&url)
+                                                .timeout(std::time::Duration::from_secs(12))
+                                                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                                                .header("Referer", "https://chat.zalo.me/")
+                                                .send()
+                                                .await
+                                            {
+                                                Ok(resp) if resp.status().is_success() => {
+                                                    permanent = false;
                                                     resp.bytes().await.ok()
-                                                } else {
+                                                }
+                                                Ok(resp) => {
+                                                    log_response(resp.status());
+                                                    if !matches!(resp.status().as_u16(), 403 | 404 | 410) {
+                                                        permanent = false;
+                                                    }
                                                     None
                                                 }
-                                            }
-                                            Err(_) => None,
-                                        };
-                                        (body.map(|b| b.to_vec()), true)
+                                                Err(_) => {
+                                                    permanent = false;
+                                                    None
+                                                }
+                                            };
+                                        }
+                                        (body.map(|b| b.to_vec()), true, permanent, hint)
                                     };
                                 let Some(bytes) = bytes_opt else {
-                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed { key });
+                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                        key,
+                                        permanent: permanent_fail,
+                                    });
                                     ctx_clone.request_repaint();
                                     return;
                                 };
 
+                                let Ok(_decode_permit) = decode_sem.acquire_owned().await else {
+                                    return;
+                                };
                                 let _ = tokio::task::spawn_blocking(move || {
+                                    let _permit_guard = _decode_permit;
                                     let is_svg = bytes.len() >= 5
                                         && (bytes.starts_with(b"<svg")
                                             || bytes.starts_with(b"<?xml")
@@ -4180,17 +4367,26 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     if is_svg {
                                         // SVG không decode được bằng image crate: fail vĩnh viễn,
                                         // không xoá cache, bubble hiển thị link fallback (#5508).
-                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed { key });
+                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                            key,
+                                            permanent: true,
+                                        });
                                         ctx_clone.request_repaint();
                                         return;
                                     }
-                                    let decoded = decode_image_with_fallback(&bytes, &url);
+                                    let decoded = decode_image_with_fallback(&bytes, &decode_hint);
                                     let Some((mut dyn_img, transcoded_png)) = decoded else {
+                                        if key.starts_with("thumb_") {
+                                            crate::logger::log_sync("image preview decode failed");
+                                        }
                                         if !from_network {
                                             // Corrupt cache entry: drop it so the next request refetches.
                                             let _ = std::fs::remove_file(&cache_path);
                                         }
-                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed { key });
+                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                            key,
+                                            permanent: false,
+                                        });
                                         ctx_clone.request_repaint();
                                         return;
                                     };
@@ -4720,15 +4916,19 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let status_res =
-                                    crate::chat::check_friendship_status(&s, &user_id).await;
-                                let online_opt =
-                                    crate::chat::get_user_online_status(&s, &user_id).await.ok();
-                                if let Ok(status) = status_res {
+                                if let Ok((status, is_oa)) =
+                                    crate::chat::check_friendship_or_oa(&s, &user_id).await
+                                {
+                                    let online_opt = if is_oa {
+                                        None
+                                    } else {
+                                        crate::chat::get_user_online_status(&s, &user_id).await.ok()
+                                    };
                                     let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {
                                         user_id,
                                         status,
                                         online: online_opt,
+                                        is_oa,
                                     });
                                     ctx_clone.request_repaint();
                                 }
@@ -4746,6 +4946,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             user_id,
                                             status: crate::chat::FriendshipStatus::Friend,
                                             online: None,
+                                            is_oa: false,
                                         });
                                         let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
                                             "Đã đồng ý kết bạn với {user_name}!"
@@ -4774,6 +4975,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         user_id,
                                         status: crate::chat::FriendshipStatus::Stranger,
                                         online: None,
+                                        is_oa: false,
                                     });
                                     let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
                                         "Đã từ chối lời mời kết bạn của {user_name}."
@@ -4793,6 +4995,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         user_id,
                                         status: crate::chat::FriendshipStatus::Stranger,
                                         online: None,
+                                        is_oa: false,
                                     });
                                     let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
                                         "Đã hủy lời mời kết bạn tới {user_name}."
@@ -4813,6 +5016,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         user_id,
                                         status: crate::chat::FriendshipStatus::Friend,
                                         online: None,
+                                        is_oa: false,
                                     });
                                     let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
                                         "Đã đồng ý kết bạn với {user_name}! Bạn có thể gọi lại ngay."
@@ -4832,6 +5036,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             user_id: user_id.clone(),
                                             status: crate::chat::FriendshipStatus::OutgoingPending,
                                             online: None,
+                                            is_oa: false,
                                         });
                                         let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(format!(
                                             "Đã gửi lời mời kết bạn tới {user_name} ({user_id})."
@@ -5407,8 +5612,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 // No ffmpeg -> no thumbnail, no crash: the bubble
                                 // keeps its fallback card below.
                                 if !crate::media::is_ffmpeg_available() {
-                                    let _ = gui_tx_clone
-                                        .send(GuiEvent::StickerImageFailed { key });
+                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                        key,
+                                        permanent: false,
+                                    });
                                     ctx_clone.request_repaint();
                                     return;
                                 }
@@ -5422,8 +5629,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     }
                                 };
                                 let Some(bytes) = bytes else {
-                                    let _ = gui_tx_clone
-                                        .send(GuiEvent::StickerImageFailed { key });
+                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                        key,
+                                        permanent: false,
+                                    });
                                     ctx_clone.request_repaint();
                                     return;
                                 };
@@ -5434,8 +5643,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 .ok()
                                 .flatten();
                                 let Some(rgba) = frame else {
-                                    let _ = gui_tx_clone
-                                        .send(GuiEvent::StickerImageFailed { key });
+                                    let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
+                                        key,
+                                        permanent: false,
+                                    });
                                     ctx_clone.request_repaint();
                                     return;
                                 };
@@ -5749,42 +5960,11 @@ async fn download_attachment_with_original_name(
     let category = crate::storage_manager::MediaCategory::from_filename(&clean_name);
     let target_dir = crate::storage_manager::ensure_media_category_dir(account_uin, category);
 
-    tokio::task::spawn_blocking(move || write_unique_file(&target_dir, &clean_name, &bytes))
-        .await
-        .map_err(|e| format!("Lỗi tác vụ lưu file: {e}"))?
-}
-
-/// Write `bytes` into `target_dir` as `name`, appending ` (1)`, ` (2)`, ... before the
-/// extension instead of overwriting an existing file. Returns `(final_name, full_path)`.
-fn write_unique_file(
-    target_dir: &std::path::Path,
-    name: &str,
-    bytes: &[u8],
-) -> Result<(String, String), String> {
-    std::fs::create_dir_all(target_dir)
-        .map_err(|e| format!("Không thể tạo thư mục lưu file: {e}"))?;
-
-    let (stem, ext) = match name.rfind('.') {
-        Some(dot_idx) if dot_idx > 0 && dot_idx + 1 < name.len() => {
-            (&name[..dot_idx], Some(&name[dot_idx + 1..]))
-        }
-        _ => (name, None),
-    };
-
-    let mut dest_path = target_dir.join(name);
-    let mut final_name = name.to_string();
-    let mut suffix_idx = 1_u32;
-    while dest_path.exists() {
-        final_name = match ext {
-            Some(e) => format!("{stem} ({suffix_idx}).{e}"),
-            None => format!("{stem} ({suffix_idx})"),
-        };
-        dest_path = target_dir.join(&final_name);
-        suffix_idx += 1;
-    }
-
-    std::fs::write(&dest_path, bytes).map_err(|e| format!("Không thể ghi tập tin: {e}"))?;
-    Ok((final_name, dest_path.display().to_string()))
+    tokio::task::spawn_blocking(move || {
+        crate::storage_manager::write_unique_file_atomic(&target_dir, &clean_name, &bytes)
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ lưu file: {e}"))?
 }
 
 /// Download a photo or video and save it straight into the OS Downloads folder (no
@@ -5822,7 +6002,7 @@ async fn save_media_to_downloads(
         if !media_copy.exists() {
             let _ = std::fs::write(&media_copy, &bytes);
         }
-        write_unique_file(&target_dir, &name, &bytes)
+        crate::storage_manager::write_unique_file_atomic(&target_dir, &name, &bytes)
     })
     .await
     .map_err(|e| format!("Lỗi tác vụ lưu file: {e}"))?
@@ -5883,11 +6063,46 @@ fn media_file_name(hint: &str, url: &str, content_type: &str, ts: i64) -> String
 }
 
 /// Download attachment bytes for in-app preview, bounded at 10 MiB (no disk write).
+async fn fetch_and_parse_zinstant_card(
+    url: &str,
+    base: &crate::chat::OaRichCard,
+) -> Option<crate::chat::OaRichCard> {
+    const MAX_ZINSTANT_HTML_BYTES: usize = 512 * 1024;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let mut resp = client
+        .get(url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_ZINSTANT_HTML_BYTES as u64)
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > MAX_ZINSTANT_HTML_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let html = String::from_utf8_lossy(&buf);
+    crate::chat::parse_zinstant_html(&html, base)
+}
+
 async fn download_preview_bytes(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<Vec<u8>, String> {
-    let resp = client
+    let mut resp = client
         .get(url)
         .send()
         .await
@@ -5901,14 +6116,22 @@ async fn download_preview_bytes(
     {
         return Err("File quá lớn để xem trước (>10MB), hãy tải về.".to_string());
     }
-    let bytes = resp
-        .bytes()
+    let cap = resp
+        .content_length()
+        .map(|len| len.min(crate::doc_preview::MAX_PREVIEW_BYTES as u64) as usize)
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("Lỗi đọc dữ liệu tập tin: {e}"))?;
-    if bytes.len() > crate::doc_preview::MAX_PREVIEW_BYTES {
-        return Err("File quá lớn để xem trước (>10MB), hãy tải về.".to_string());
+        .map_err(|e| format!("Lỗi đọc dữ liệu tập tin: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > crate::doc_preview::MAX_PREVIEW_BYTES {
+            return Err("File quá lớn để xem trước (>10MB), hãy tải về.".to_string());
+        }
+        buf.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(buf)
 }
 
 /// Maximum pixel dimension for decoded GUI textures by key prefix.

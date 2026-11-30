@@ -583,17 +583,55 @@ pub fn switch_to_account(current_uin: &str, target_uin: &str) -> Result<()> {
     Ok(())
 }
 
-/// Delete a saved account and all of its isolated history/cache/sync files from `accounts/`
+/// Remove `path` recursively if present, returning `Ok(true)` if removed and `Ok(false)` when absent.
+fn remove_dir_all_if_exists(path: &Path) -> Result<bool> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Delete a saved account and all of its isolated history/cache/sync files from `<data_dir>/accounts/`.
+pub fn delete_saved_account_in(data_dir: &Path, uin: &str) -> Result<()> {
+    if !is_safe_uin(uin) {
+        return Ok(());
+    }
+    let dir = accounts_dir_in(data_dir);
+    let mut errors = Vec::<String>::new();
+
+    let session_file = dir.join(format!("{uin}.json"));
+    if let Err(e) = remove_file_if_exists(&session_file) {
+        errors.push(format!("{}: {e}", session_file.display()));
+    }
+
+    for suffix in ["_threads.json", "_history.db", "_history.db-wal", "_history.db-shm"] {
+        let target = dir.join(format!("{uin}{suffix}"));
+        if let Err(e) = remove_file_if_exists(&target) {
+            errors.push(format!("{}: {e}", target.display()));
+        }
+    }
+
+    let account_subdir = dir.join(uin);
+    if let Err(e) = remove_dir_all_if_exists(&account_subdir) {
+        errors.push(format!("{}: {e}", account_subdir.display()));
+    }
+
+    if !errors.is_empty() {
+        anyhow::bail!(
+            "Không thể xóa hoàn toàn dữ liệu tài khoản {uin}: {}",
+            errors.join("; ")
+        );
+    }
+    Ok(())
+}
+
+/// Delete a saved account and all of its isolated history/cache/sync files from `accounts/`.
 pub fn delete_saved_account(uin: &str) -> Result<()> {
     if !is_safe_uin(uin) {
         return Ok(());
     }
-    let dir = accounts_dir();
-    let _ = std::fs::remove_file(dir.join(format!("{uin}.json")));
-    let _ = std::fs::remove_file(dir.join(format!("{uin}_threads.json")));
-    let _ = std::fs::remove_file(dir.join(format!("{uin}_history.db")));
-    let _ = std::fs::remove_file(dir.join(format!("{uin}_history.db-wal")));
-    let _ = std::fs::remove_file(dir.join(format!("{uin}_history.db-shm")));
-    let _ = std::fs::remove_dir_all(account_dir(uin));
-    Ok(())
+    let res = delete_saved_account_in(Path::new("."), uin);
+    crate::background_accounts::request_reconcile();
+    res
 }

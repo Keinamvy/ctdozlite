@@ -291,6 +291,33 @@ impl MessageStore {
         Ok(Self { conn })
     }
 
+    /// Persist an enriched [`crate::chat::OaRichCard`] into `messages.raw_json` for `msg_id`.
+    pub fn update_message_oa_card(
+        &self,
+        msg_id: &str,
+        card: &crate::chat::OaRichCard,
+    ) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT raw_json FROM messages WHERE msg_id = ?1 LIMIT 1")?;
+        let mut rows = stmt.query_map(params![msg_id], |r| r.get::<_, Option<String>>(0))?;
+        let Some(first_row) = rows.next() else {
+            return Ok(false);
+        };
+        let existing_raw = first_row?.unwrap_or_default();
+        let mut meta = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+            existing_raw.trim(),
+        )
+        .unwrap_or_default();
+        meta.insert("oa_card".into(), serde_json::to_value(card)?);
+        let updated_raw = serde_json::Value::Object(meta).to_string();
+        let changed = self.conn.execute(
+            "UPDATE messages SET raw_json = ?1 WHERE msg_id = ?2",
+            params![updated_raw, msg_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// One-time migration (`user_version = 2`): repairs Sync V2 messages that were previously
     /// imported with bare call durations (`"0:18"`, `""` + `sendBubbleMessage`), photos mislabeled
     /// as `[Tin nhắn thoại]`, empty-text link/photo rows, or `ChatInfo` pin notices marked `chat.undo`.
@@ -1652,6 +1679,7 @@ impl MessageStore {
                           AND TRIM(excluded.name) != ('Nhóm ' || LTRIM(excluded.thread_id, 'gG_'))
                           AND NOT (excluded.name LIKE 'Người dùng %' AND TRIM(SUBSTR(excluded.name, length('Người dùng ') + 1)) GLOB '[0-9]*')
                           AND NOT (excluded.name LIKE 'Nhóm %' AND TRIM(SUBSTR(excluded.name, length('Nhóm ') + 1)) GLOB '[0-9]*')
+                          AND NOT (excluded.name LIKE 'Hội thoại %' AND TRIM(SUBSTR(excluded.name, length('Hội thoại ') + 1)) GLOB '[0-9]*')
                           AND (
                               threads.name IS NULL OR TRIM(threads.name) = ''
                               OR TRIM(threads.name) = threads.thread_id
@@ -1660,6 +1688,7 @@ impl MessageStore {
                               OR TRIM(threads.name) = ('Nhóm ' || LTRIM(threads.thread_id, 'gG_'))
                               OR (threads.name LIKE 'Người dùng %' AND TRIM(SUBSTR(threads.name, length('Người dùng ') + 1)) GLOB '[0-9]*')
                               OR (threads.name LIKE 'Nhóm %' AND TRIM(SUBSTR(threads.name, length('Nhóm ') + 1)) GLOB '[0-9]*')
+                              OR (threads.name LIKE 'Hội thoại %' AND TRIM(SUBSTR(threads.name, length('Hội thoại ') + 1)) GLOB '[0-9]*')
                           )
                      THEN excluded.name
                      ELSE COALESCE(NULLIF(threads.name, ''), excluded.name)
@@ -2049,6 +2078,7 @@ impl MessageStore {
                 let mut reply_to_id = None;
                 let mut reply_to_sender = None;
                 let mut reply_to_text = None;
+                let mut reply_to_thumb = None;
                 let mut reactions = Vec::new();
                 let mut reaction_summaries = Vec::new();
                 let mut is_pinned = false;
@@ -2058,6 +2088,7 @@ impl MessageStore {
                 let mut link_title = None;
                 let mut link_desc = None;
                 let mut link_thumb = None;
+                let mut photo_original_url = None;
                 let mut link_src = None;
                 let mut oa_card: Option<crate::chat::OaRichCard> = None;
                 let mut media_group: Option<crate::chat::MediaGroupLayout> = None;
@@ -2104,6 +2135,7 @@ impl MessageStore {
                             existing.link_title = None;
                             existing.link_desc = None;
                             existing.link_thumb = None;
+                            existing.photo_original_url = None;
                             existing.link_src = None;
                             existing.oa_card = None;
                             existing.media_group = None;
@@ -2137,6 +2169,10 @@ impl MessageStore {
                             .map(str::to_string);
                         reply_to_text = val
                             .get("reply_to_text")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        reply_to_thumb = val
+                            .get("reply_to_thumb")
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
                         if let Some(arr) = val.get("reactions").and_then(|v| v.as_array()) {
@@ -2189,6 +2225,10 @@ impl MessageStore {
                             .map(str::to_string);
                         link_thumb = val
                             .get("link_thumb")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        photo_original_url = val
+                            .get("photo_original_url")
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
                         link_src = val
@@ -2273,6 +2313,7 @@ impl MessageStore {
                     reply_to_id,
                     reply_to_sender,
                     reply_to_text,
+                    reply_to_thumb,
                     reactions,
                     reaction_summaries,
                     is_pinned,
@@ -2282,6 +2323,7 @@ impl MessageStore {
                     link_title,
                     link_desc,
                     link_thumb,
+                    photo_original_url,
                     link_src,
                     oa_card,
                     media_group,
@@ -2329,6 +2371,9 @@ impl MessageStore {
                         existing.sticker_cate_id = cm.sticker_cate_id;
                         existing.sticker_type = cm.sticker_type;
                     }
+                    if existing.reply_to_thumb.is_none() && cm.reply_to_thumb.is_some() {
+                        existing.reply_to_thumb = cm.reply_to_thumb.clone();
+                    }
                     if existing.reply_to_text.is_none() && cm.reply_to_text.is_some() {
                         existing.reply_to_id = cm.reply_to_id;
                         existing.reply_to_sender = cm.reply_to_sender;
@@ -2355,7 +2400,18 @@ impl MessageStore {
                             existing.link_desc = cm.link_desc;
                         }
                     }
-                    if existing.oa_card.is_none() && cm.oa_card.is_some() {
+                    if existing.id == cm.id && cm.photo_original_url.is_some() {
+                        existing.photo_original_url = cm.photo_original_url;
+                    }
+                    let cur_oa_richness = existing
+                        .oa_card
+                        .as_ref()
+                        .map_or(0, crate::chat::OaRichCard::richness);
+                    if cm
+                        .oa_card
+                        .as_ref()
+                        .is_some_and(|c| c.richness() > cur_oa_richness)
+                    {
                         existing.oa_card = cm.oa_card;
                     }
                     if existing.reactions.is_empty() && !cm.reactions.is_empty() {
@@ -2424,6 +2480,9 @@ impl From<&ChatMessage> for StoredMessage {
         if let Some(ref rtext) = m.reply_to_text {
             meta.insert("reply_to_text".into(), serde_json::json!(rtext));
         }
+        if let Some(ref rthumb) = m.reply_to_thumb {
+            meta.insert("reply_to_thumb".into(), serde_json::json!(rthumb));
+        }
         if !m.reactions.is_empty() {
             meta.insert("reactions".into(), serde_json::json!(m.reactions));
         }
@@ -2453,6 +2512,9 @@ impl From<&ChatMessage> for StoredMessage {
         }
         if let Some(lthumb) = &m.link_thumb {
             meta.insert("link_thumb".into(), serde_json::json!(lthumb));
+        }
+        if let Some(url) = &m.photo_original_url {
+            meta.insert("photo_original_url".into(), serde_json::json!(url));
         }
         if let Some(lsrc) = &m.link_src {
             meta.insert("link_src".into(), serde_json::json!(lsrc));

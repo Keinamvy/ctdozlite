@@ -155,26 +155,67 @@ pub fn relocate_storage_root(new_root: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(&probe);
 
     let old_root = storage_root();
-    let old_canon = old_root.canonicalize().unwrap_or_else(|_| old_root.clone());
-    let new_canon = new_root.canonicalize().unwrap_or_else(|_| new_root.to_path_buf());
+    relocate_storage_dirs(&old_root, new_root)?;
+    set_storage_root(&new_root.display().to_string());
+    Ok(())
+}
+
+fn canonicalize_for_compare(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for part in missing.iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+/// Move `media/` and `cache/` from `old_root` into `new_root`, rejecting nested paths and
+/// preserving all source data if any copy fails or encounters an existing destination file.
+pub fn relocate_storage_dirs(old_root: &Path, new_root: &Path) -> Result<(), String> {
+    let old_canon = canonicalize_for_compare(old_root);
+    let new_canon = canonicalize_for_compare(new_root);
 
     if old_canon != new_canon {
+        if new_canon.starts_with(&old_canon) || old_canon.starts_with(&new_canon) {
+            return Err(
+                "Thư mục lưu trữ mới không được lồng bên trong hoặc chứa thư mục hiện tại."
+                    .to_string(),
+            );
+        }
+        let mut copied_sources = Vec::new();
         for sub in ["media", "cache"] {
             let src = old_root.join(sub);
             let dst = new_root.join(sub);
             if src.is_dir() {
-                let _ = copy_dir_recursive(&src, &dst);
-                let _ = std::fs::remove_dir_all(&src);
+                copy_dir_recursive(&src, &dst)
+                    .map_err(|e| format!("Không thể sao chép thư mục {sub}: {e}"))?;
+                copied_sources.push(src);
             } else {
-                let _ = std::fs::create_dir_all(&dst);
+                std::fs::create_dir_all(&dst)
+                    .map_err(|e| format!("Không thể tạo thư mục {sub}: {e}"))?;
             }
         }
+        for src in copied_sources {
+            let _ = std::fs::remove_dir_all(&src);
+        }
     } else {
-        let _ = std::fs::create_dir_all(new_root.join("media"));
-        let _ = std::fs::create_dir_all(new_root.join("cache"));
+        std::fs::create_dir_all(new_root.join("media"))
+            .map_err(|e| format!("Không thể tạo thư mục media: {e}"))?;
+        std::fs::create_dir_all(new_root.join("cache"))
+            .map_err(|e| format!("Không thể tạo thư mục cache: {e}"))?;
     }
-
-    set_storage_root(&new_root.display().to_string());
     Ok(())
 }
 
@@ -183,14 +224,82 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
+        let src_path = entry.path();
         let dest_path = dst.join(entry.file_name());
+        if ty.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("Không hỗ trợ liên kết tượng trưng: {}", src_path.display()),
+            ));
+        }
         if ty.is_dir() {
-            copy_dir_recursive(&entry.path(), &dest_path)?;
-        } else if ty.is_file() && !dest_path.exists() {
-            let _ = std::fs::copy(entry.path(), dest_path);
+            copy_dir_recursive(&src_path, &dest_path)?;
+        } else if ty.is_file() {
+            if dest_path.exists() || dest_path.symlink_metadata().is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("Tập tin đích đã tồn tại: {}", dest_path.display()),
+                ));
+            }
+            std::fs::copy(&src_path, &dest_path)?;
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("Không hỗ trợ mục: {}", src_path.display()),
+            ));
         }
     }
     Ok(())
+}
+
+/// Atomically create a unique file in `target_dir` for `name` (appending ` (1)`, ` (2)`, ...
+/// before the extension on collision) and write `bytes`. Returns `(final_name, full_path)`.
+pub fn write_unique_file_atomic(
+    target_dir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(String, String), String> {
+    use std::io::Write;
+
+    std::fs::create_dir_all(target_dir)
+        .map_err(|e| format!("Không thể tạo thư mục lưu file: {e}"))?;
+
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot_idx) if dot_idx > 0 && dot_idx + 1 < name.len() => {
+            (&name[..dot_idx], Some(&name[dot_idx + 1..]))
+        }
+        _ => (name, None),
+    };
+
+    for suffix_idx in 0_u32..=10_000 {
+        let final_name = if suffix_idx == 0 {
+            name.to_string()
+        } else {
+            match ext {
+                Some(e) => format!("{stem} ({suffix_idx}).{e}"),
+                None => format!("{stem} ({suffix_idx})"),
+            }
+        };
+        let dest_path = target_dir.join(&final_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest_path)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&dest_path);
+                    return Err(format!("Không thể ghi tập tin: {e}"));
+                }
+                return Ok((final_name, dest_path.display().to_string()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Không thể ghi tập tin: {e}")),
+        }
+    }
+
+    Err("Không thể tạo tên tập tin duy nhất sau 10000 lần thử".to_string())
 }
 
 /// Delete all temporary cache files (`cache/`, legacy `stickers_cache/`, and `accounts/*/media_cache/`).

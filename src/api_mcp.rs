@@ -97,6 +97,36 @@ pub fn match_autoreply_rule(
     None
 }
 
+fn resolve_db_for_uin(uin: &str, configured_db: &str) -> Option<String> {
+    if !configured_db.is_empty() {
+        Some(configured_db.to_string())
+    } else {
+        (!uin.is_empty()).then(|| store::db_path_for_account(uin))
+    }
+}
+
+async fn resolve_session_context(
+    session: &Arc<Mutex<Session>>,
+    configured_db: &str,
+) -> (String, Option<String>) {
+    let uin = {
+        let s = session.lock().await;
+        s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default()
+    };
+    let db = resolve_db_for_uin(&uin, configured_db);
+    (uin, db)
+}
+
+fn load_account_threads(uin: &str, db_path: &str, max_msgs: usize) -> Vec<chat::Thread> {
+    let mut threads = if !uin.is_empty() {
+        chat::load_threads_cache_for(uin)
+    } else {
+        chat::load_threads_cache()
+    };
+    store::load_history_into_threads(db_path, &mut threads, max_msgs);
+    threads
+}
+
 /// Handle a single MCP JSON-RPC 2.0 request object and return the JSON-RPC response (`None` for notifications).
 pub async fn handle_mcp_request(
     session: &Arc<Mutex<Session>>,
@@ -174,13 +204,25 @@ pub async fn handle_mcp_request_bound(
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
             let content = match uri {
                 "zalo://threads" => {
-                    let mut threads = chat::load_threads_cache();
-                    store::load_history_into_threads(db_path, &mut threads, 20);
-                    serde_json::to_string_pretty(&threads).unwrap_or_else(|_| "[]".into())
+                    let (uin, effective_db) = resolve_session_context(session, db_path).await;
+                    match effective_db {
+                        Some(ref db) => {
+                            let threads = load_account_threads(&uin, db, 20);
+                            serde_json::to_string_pretty(&threads).unwrap_or_else(|_| "[]".into())
+                        }
+                        None => "[]".into(),
+                    }
                 }
                 "zalo://scheduled" => {
-                    let list = scheduler::list_pending_scheduled(db_path, None).unwrap_or_default();
-                    serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())
+                    let (_, effective_db) = resolve_session_context(session, db_path).await;
+                    match effective_db {
+                        Some(ref db) => {
+                            let list =
+                                scheduler::list_pending_scheduled(db, None).unwrap_or_default();
+                            serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())
+                        }
+                        None => "[]".into(),
+                    }
                 }
                 "zalo://autoreply" => {
                     let rules = load_autoreply_rules();
@@ -359,21 +401,31 @@ async fn execute_tool_call(
 ) -> (bool, Value) {
     match name {
         "zalo_status" => {
-            let s = session.lock().await;
-            let logged_in = s.login.is_some() && s.zpw_sek.is_some();
-            let uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or("");
-            let display_name = s
-                .login
-                .as_ref()
-                .map(|l| l.display_name.as_str())
-                .unwrap_or("");
-            let thread_count = MessageStore::open(db_path)
-                .and_then(|st| st.all_threads())
-                .map(|v| v.len())
-                .unwrap_or(0);
-            let scheduled_count = scheduler::list_pending_scheduled(db_path, None)
-                .map(|v| v.len())
-                .unwrap_or(0);
+            let (logged_in, uin, display_name) = {
+                let s = session.lock().await;
+                let logged_in = s.login.is_some() && s.zpw_sek.is_some();
+                let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+                let display_name = s
+                    .login
+                    .as_ref()
+                    .map(|l| l.display_name.clone())
+                    .unwrap_or_default();
+                (logged_in, uin, display_name)
+            };
+            let effective_db = resolve_db_for_uin(&uin, db_path);
+            let (thread_count, scheduled_count) = match effective_db.as_deref() {
+                Some(db) => {
+                    let tc = MessageStore::open(db)
+                        .and_then(|st| st.all_threads())
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    let sc = scheduler::list_pending_scheduled(db, None)
+                        .map(|v| v.len())
+                        .unwrap_or(0);
+                    (tc, sc)
+                }
+                None => (0, 0),
+            };
             (
                 false,
                 json!({
@@ -394,8 +446,11 @@ async fn execute_tool_call(
                 .and_then(Value::as_u64)
                 .unwrap_or(50)
                 .min(500) as usize;
-            let mut threads = chat::load_threads_cache();
-            store::load_history_into_threads(db_path, &mut threads, 5);
+            let (uin, effective_db) = resolve_session_context(session, db_path).await;
+            let Some(effective_db) = effective_db else {
+                return (false, json!({ "threads": [] }));
+            };
+            let threads = load_account_threads(&uin, &effective_db, 5);
             let items: Vec<Value> = threads
                 .into_iter()
                 .take(limit)
@@ -424,7 +479,11 @@ async fn execute_tool_call(
                 .and_then(Value::as_u64)
                 .unwrap_or(50)
                 .min(500) as usize;
-            match MessageStore::open(db_path).and_then(|st| st.messages_for(tid, limit)) {
+            let (_, effective_db) = resolve_session_context(session, db_path).await;
+            let Some(effective_db) = effective_db else {
+                return (false, json!({ "thread_id": tid, "messages": [] }));
+            };
+            match MessageStore::open(&effective_db).and_then(|st| st.messages_for(tid, limit)) {
                 Ok(msgs) => (false, json!({ "thread_id": tid, "messages": msgs })),
                 Err(e) => (true, json!({ "error": e.to_string() })),
             }
@@ -444,7 +503,11 @@ async fn execute_tool_call(
                 .and_then(Value::as_u64)
                 .unwrap_or(50)
                 .min(200) as usize;
-            match MessageStore::open(db_path).and_then(|st| st.search_messages(q, limit)) {
+            let (_, effective_db) = resolve_session_context(session, db_path).await;
+            let Some(effective_db) = effective_db else {
+                return (false, json!({ "query": q, "results": [] }));
+            };
+            match MessageStore::open(&effective_db).and_then(|st| st.search_messages(q, limit)) {
                 Ok(hits) => (false, json!({ "query": q, "results": hits })),
                 Err(e) => (true, json!({ "error": e.to_string() })),
             }
@@ -497,8 +560,12 @@ async fn execute_tool_call(
                     Err(e) => return (true, json!({ "error": e })),
                 },
             };
+            let (_, effective_db) = resolve_session_context(session, db_path).await;
+            let Some(effective_db) = effective_db else {
+                return (true, json!({ "error": "Chưa đăng nhập phiên Zalo" }));
+            };
             match scheduler::schedule_message(
-                db_path,
+                &effective_db,
                 to_id,
                 thread_name,
                 is_group,
@@ -518,7 +585,11 @@ async fn execute_tool_call(
                 return reject;
             }
             let action = args.get("action").and_then(Value::as_str).unwrap_or("status");
-            match crate::store::MessageStore::open(db_path) {
+            let (_, effective_db) = resolve_session_context(session, db_path).await;
+            let Some(effective_db) = effective_db else {
+                return (true, json!({ "error": "Chưa đăng nhập phiên Zalo" }));
+            };
+            match crate::store::MessageStore::open(&effective_db) {
                 Ok(mut st) => match action {
                     "on" | "off" => {
                         let val = if action == "on" { "true" } else { "false" };
@@ -743,7 +814,11 @@ pub async fn handle_rest_request(
         }
         ("GET", "/api/v1/scheduled") => {
             let tid = query_params.get("thread_id").map(String::as_str);
-            match scheduler::list_pending_scheduled(db_path, tid) {
+            let (_, effective_db) = resolve_session_context(session, db_path).await;
+            let Some(effective_db) = effective_db else {
+                return (200, json!({ "ok": true, "scheduled": [] }));
+            };
+            match scheduler::list_pending_scheduled(&effective_db, tid) {
                 Ok(list) => (200, json!({ "ok": true, "scheduled": list })),
                 Err(e) => (500, json!({ "ok": false, "error": e.to_string() })),
             }
@@ -753,7 +828,11 @@ pub async fn handle_rest_request(
             let Ok(id) = id_str.parse::<i64>() else {
                 return (400, json!({ "ok": false, "error": "Invalid scheduled id" }));
             };
-            match scheduler::cancel_scheduled_message(db_path, id) {
+            let (_, effective_db) = resolve_session_context(session, db_path).await;
+            let Some(effective_db) = effective_db else {
+                return (400, json!({ "ok": false, "error": "Chưa đăng nhập phiên Zalo" }));
+            };
+            match scheduler::cancel_scheduled_message(&effective_db, id) {
                 Ok(cancelled) => (200, json!({ "ok": true, "cancelled": cancelled })),
                 Err(e) => (500, json!({ "ok": false, "error": e.to_string() })),
             }
@@ -777,9 +856,14 @@ pub async fn handle_rest_request(
             }
         }
         ("GET", "/api/v1/export") => {
-            let mut threads = chat::load_threads_cache();
-            store::load_history_into_threads(db_path, &mut threads, 1000);
-            let scheduled = scheduler::list_pending_scheduled(db_path, None).unwrap_or_default();
+            let (uin, effective_db) = resolve_session_context(session, db_path).await;
+            let (threads, scheduled) = match effective_db {
+                Some(ref db) => (
+                    load_account_threads(&uin, db, 1000),
+                    scheduler::list_pending_scheduled(db, None).unwrap_or_default(),
+                ),
+                None => (Vec::new(), Vec::new()),
+            };
             let autoreply = load_autoreply_rules();
             (
                 200,
@@ -837,11 +921,12 @@ pub async fn run_local_http_server(
     port: u16,
     db_path: String,
 ) -> Result<()> {
-    let bind_addr = format!("127.0.0.1:{port}");
-    let listener = TcpListener::bind(&bind_addr).await?;
     let expected_token = std::env::var("CTDOZLITE_API_TOKEN")
         .ok()
-        .filter(|s| !s.trim().is_empty());
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Cần đặt CTDOZLITE_API_TOKEN để bật REST/MCP HTTP"))?;
+    let bind_addr = format!("127.0.0.1:{port}");
+    let listener = TcpListener::bind(&bind_addr).await?;
 
     loop {
         let (mut stream, _) = listener.accept().await?;
@@ -864,32 +949,21 @@ pub async fn run_local_http_server(
             let method = parts.next().unwrap_or("GET");
             let path = parts.next().unwrap_or("/");
 
-            if method == "OPTIONS" {
-                let cors = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\n\r\n";
-                let _ = stream.write_all(cors.as_bytes()).await;
+            let authorized = head.lines().any(|line| {
+                line.split_once(':').is_some_and(|(name, value)| {
+                    name.eq_ignore_ascii_case("authorization")
+                        && value.trim().strip_prefix("Bearer ") == Some(tok.as_str())
+                })
+            });
+            if !authorized {
+                let body_str = json!({ "ok": false, "error": "Unauthorized: invalid or missing Bearer token" }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
                 return;
-            }
-
-            if let Some(ref expected) = tok {
-                let authorized = head.lines().any(|line| {
-                    let lower = line.to_ascii_lowercase();
-                    if lower.starts_with("authorization:") {
-                        let val = line[14..].trim().trim_start_matches("Bearer ").trim();
-                        val == expected
-                    } else {
-                        false
-                    }
-                });
-                if !authorized {
-                    let body_str = json!({ "ok": false, "error": "Unauthorized: invalid or missing Bearer token" }).to_string();
-                    let resp = format!(
-                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
-                        body_str.len(),
-                        body_str
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    return;
-                }
             }
 
             let (status, json_val) =
@@ -903,7 +977,7 @@ pub async fn run_local_http_server(
             };
             let body_str = serde_json::to_string(&json_val).unwrap_or_else(|_| "{}".into());
             let resp = format!(
-                "HTTP/1.1 {status_text}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status_text}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body_str.len(),
                 body_str
             );

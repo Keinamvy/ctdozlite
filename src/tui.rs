@@ -18,7 +18,7 @@ use anyhow::Result;
 use crossterm::{
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        MouseEvent, MouseEventKind,
+        MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -87,6 +87,176 @@ enum Overlay {
     Help,
     Log,
     Sticker,
+    CommandPalette,
+}
+
+/// Entry shown in the OpenCode-style `Ctrl+K` command palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaletteCommand {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub shortcut: &'static str,
+    pub keywords: &'static str,
+}
+
+/// Static catalog of commands available from the `Ctrl+K` / `Ctrl+P` palette.
+pub const PALETTE_COMMANDS: [PaletteCommand; 13] = [
+    PaletteCommand {
+        id: "sync",
+        label: "Đồng bộ tin nhắn từ điện thoại (Sync V2)",
+        shortcut: "/sync",
+        keywords: "sync dong bo dien thoai phone v2 history",
+    },
+    PaletteCommand {
+        id: "refresh",
+        label: "Làm mới danh sách hội thoại",
+        shortcut: "/refresh",
+        keywords: "refresh lam moi reload threads",
+    },
+    PaletteCommand {
+        id: "search",
+        label: "Tìm kiếm hội thoại",
+        shortcut: "/search",
+        keywords: "search tim hoi thoai thread filter",
+    },
+    PaletteCommand {
+        id: "find",
+        label: "Tìm tin nhắn trong hội thoại hiện tại",
+        shortcut: "Ctrl+F",
+        keywords: "find tim tin nhan message",
+    },
+    PaletteCommand {
+        id: "sidebar",
+        label: "Ẩn / đổi kích thước thanh hội thoại (Sidebar)",
+        shortcut: "Ctrl+B",
+        keywords: "sidebar panel an hien cot trai",
+    },
+    PaletteCommand {
+        id: "filter",
+        label: "Đổi bộ lọc (Tất cả / Cá nhân / Nhóm)",
+        shortcut: "Tab lọc",
+        keywords: "filter loc ca nhan nhom group direct",
+    },
+    PaletteCommand {
+        id: "sticker",
+        label: "Mở kho Sticker",
+        shortcut: "F2",
+        keywords: "sticker nhan dan emoji",
+    },
+    PaletteCommand {
+        id: "attach",
+        label: "Gửi tệp / ảnh đính kèm",
+        shortcut: "F3",
+        keywords: "attach file anh gui tep",
+    },
+    PaletteCommand {
+        id: "history",
+        label: "Tải thêm lịch sử nhóm từ máy chủ",
+        shortcut: "/history",
+        keywords: "history lich su nhom cu older",
+    },
+    PaletteCommand {
+        id: "unread_clear",
+        label: "Xoá toàn bộ đánh dấu chưa đọc",
+        shortcut: "",
+        keywords: "unread chua doc clear xoa",
+    },
+    PaletteCommand {
+        id: "help",
+        label: "Mở bảng phím tắt & trợ giúp",
+        shortcut: "F1",
+        keywords: "help tro giup phim tat",
+    },
+    PaletteCommand {
+        id: "log",
+        label: "Mở nhật ký chẩn đoán (--dev)",
+        shortcut: "",
+        keywords: "log nhat ky debug dev",
+    },
+    PaletteCommand {
+        id: "logout",
+        label: "Đăng xuất tài khoản",
+        shortcut: "",
+        keywords: "logout dang xuat thoat tai khoan",
+    },
+];
+
+/// Compact 4-line pure 7-bit ASCII `ctdozlite` badge pinned to the bottom-left sidebar corner.
+pub const SIDEBAR_ASCII_LOGO: [&str; 4] = [
+    " __  _     _          _ _ _",
+    "/ _|| |_ _| |___  ___| (_) |_ ___",
+    "\\__||  _/ _ / _ \\|_ /| | |  _/ -_)",
+    "    |_| \\___\\___//__||_|_|\\__\\___|",
+];
+
+/// Responsive height for the bottom-left `ctdozlite` ASCII corner badge.
+///
+/// Collapses to a 1-line label on narrow/short terminals and hides completely on tiny screens
+/// so resizing never clips or shifts borders.
+pub fn sidebar_brand_height(sidebar_w: u16, sidebar_h: u16) -> u16 {
+    if sidebar_w >= 37 && sidebar_h >= 16 {
+        5
+    } else if sidebar_w >= 14 && sidebar_h >= 10 {
+        2
+    } else {
+        0
+    }
+}
+
+/// True for unresolved 32-char Sync V2 `globalId` placeholder threads that carry no messages.
+pub fn is_unresolved_global_id_ghost(id: &str, name: &str, msg_count: usize) -> bool {
+    if msg_count > 0 {
+        return false;
+    }
+    let bare = id
+        .trim()
+        .strip_prefix("oneone/")
+        .or_else(|| id.trim().strip_prefix("group/"))
+        .unwrap_or(id.trim());
+    let looks_like_global_id = bare.len() == 32
+        && bare.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && bare.bytes().any(|b| b.is_ascii_uppercase());
+    if !looks_like_global_id {
+        return false;
+    }
+    let n = name.trim();
+    n.is_empty() || n.starts_with("Người dùng ") || n.starts_with("Hội thoại ")
+}
+
+/// Check whether `(col, row)` falls inside `rect`.
+pub fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && col >= rect.x
+        && col < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+}
+
+/// Map a mouse row inside the 2-line-per-item sidebar list to a filtered thread index.
+pub fn sidebar_row_to_index(list_rect: Rect, offset: usize, row: u16, total: usize) -> Option<usize> {
+    if row < list_rect.y || row >= list_rect.y.saturating_add(list_rect.height) {
+        return None;
+    }
+    let idx = offset + ((row - list_rect.y) as usize) / 2;
+    (idx < total).then_some(idx)
+}
+/// Filter `PALETTE_COMMANDS` by case-insensitive substring match against label, id, or keywords.
+pub fn filter_palette_commands(query: &str) -> Vec<PaletteCommand> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return PALETTE_COMMANDS.to_vec();
+    }
+    PALETTE_COMMANDS
+        .iter()
+        .copied()
+        .filter(|c| {
+            c.id.contains(&q)
+                || c.label.to_lowercase().contains(&q)
+                || c.keywords.to_lowercase().contains(&q)
+                || c.shortcut.to_lowercase().contains(&q)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +361,12 @@ enum BgEvent {
         text: String,
     },
     UpdateAvailable(crate::gui::UpdateCheckResult),
+    SyncStatus(String),
+    SyncFinished {
+        added: usize,
+        threads: usize,
+    },
+    WsFrameReceived,
     SendFailed(String),
     ActionFailed(String),
 }
@@ -202,14 +378,15 @@ pub const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴"
 /// Truecolor palette (matches GUI `theme.rs` dark mode).
 pub mod theme {
     use ratatui::style::Color;
-    pub const BG: Color = Color::Rgb(29, 32, 37);
-    pub const PANEL: Color = Color::Rgb(34, 38, 43);
-    pub const BORDER: Color = Color::Rgb(55, 61, 69);
-    pub const ACCENT: Color = Color::Rgb(51, 132, 255);
-    pub const ACCENT_DIM: Color = Color::Rgb(31, 52, 77);
-    pub const TEXT: Color = Color::Rgb(230, 233, 238);
-    pub const MUTED: Color = Color::Rgb(139, 150, 167);
-    pub const OK: Color = Color::Rgb(55, 179, 97);
+    // OpenCode-inspired high-contrast dark palette.
+    pub const BG: Color = Color::Rgb(15, 17, 23);
+    pub const PANEL: Color = Color::Rgb(22, 25, 34);
+    pub const BORDER: Color = Color::Rgb(42, 49, 66);
+    pub const ACCENT: Color = Color::Rgb(88, 166, 255);
+    pub const ACCENT_DIM: Color = Color::Rgb(28, 45, 72);
+    pub const TEXT: Color = Color::Rgb(230, 237, 243);
+    pub const MUTED: Color = Color::Rgb(139, 148, 158);
+    pub const OK: Color = Color::Rgb(63, 185, 80);
     /// Boot sweep stops (deep blue → accent → cyan → white).
     pub const SWEEP: [Color; 6] = [
         Color::Rgb(31, 52, 77),
@@ -277,8 +454,16 @@ pub struct TuiApp<'a> {
     find_mode: bool,
     slash_sel: usize,
     threads_width: u16,
+    threads_header_rect: Rect,
+    threads_list_rect: Rect,
+    messages_rect: Rect,
+    input_rect: Rect,
+    palette_modal_rect: Rect,
+    palette_list_rect: Rect,
     reply_target: Option<ChatMessage>,
     overlay: Overlay,
+    palette_query: String,
+    palette_sel: usize,
     log_scroll: usize,
     help_scroll: usize,
     sticker: StickerState,
@@ -298,7 +483,17 @@ pub struct TuiApp<'a> {
 
 impl<'a> TuiApp<'a> {
     pub fn new(session: &'a mut Session, mut threads: Vec<Thread>) -> Self {
-        let store = crate::store::MessageStore::open("zalo_history.db").ok();
+        let uin = session
+            .login
+            .as_ref()
+            .map(|l| l.uin.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if !uin.is_empty() {
+            crate::account_manager::set_active_uin(&uin);
+        }
+        let db_path = crate::store::db_path_for_account(&uin);
+        let store = crate::store::MessageStore::open(&db_path).ok();
         if let Some(ref st) = store {
             let _ = st.hydrate_threads(&mut threads, 200);
         }
@@ -311,8 +506,9 @@ impl<'a> TuiApp<'a> {
             list_state: ListState::default(),
             selected_thread: 0,
             input_text: String::new(),
-            focus: Focus::Threads,
-            status: "Sẵn sàng".into(),
+            // OpenCode style: start directly in the composer so the user can type immediately.
+            focus: Focus::Input,
+            status: "Sẵn sàng · Ctrl+K mở bảng lệnh".into(),
             should_quit: false,
             store,
             poll_state: chat::PollState::default(),
@@ -333,8 +529,16 @@ impl<'a> TuiApp<'a> {
             find_mode: false,
             slash_sel: 0,
             threads_width: 0,
+            threads_header_rect: Rect::default(),
+            threads_list_rect: Rect::default(),
+            messages_rect: Rect::default(),
+            input_rect: Rect::default(),
+            palette_modal_rect: Rect::default(),
+            palette_list_rect: Rect::default(),
             reply_target: None,
             overlay: Overlay::None,
+            palette_query: String::new(),
+            palette_sel: 0,
             log_scroll: 0,
             help_scroll: 0,
             sticker: StickerState::default(),
@@ -373,6 +577,9 @@ impl<'a> TuiApp<'a> {
         let query = self.search.to_lowercase();
         let mut filtered = Vec::new();
         for (i, t) in self.threads.iter().enumerate() {
+            if is_unresolved_global_id_ghost(&t.id, &t.name, t.messages.len()) {
+                continue;
+            }
             if self.filter == FilterTab::Direct && t.is_group {
                 continue;
             }
@@ -1040,14 +1247,21 @@ impl<'a> TuiApp<'a> {
 
     /// Slash-command catalog: (name, args hint, description). Single source for
     /// `/help` text and the autocomplete popup.
-    pub const SLASH_COMMANDS: [(&'static str, &'static str, &'static str); 10] = [
+    pub const SLASH_COMMANDS: [(&'static str, &'static str, &'static str); 17] = [
+        ("sync", "", "đồng bộ tin nhắn từ điện thoại (Sync V2)"),
+        ("refresh", "", "làm mới danh sách hội thoại"),
+        ("search", "[từ khóa]", "tìm hội thoại trên sidebar"),
+        ("find", "<từ khóa>", "tìm trong hội thoại (= Ctrl+F)"),
+        ("sidebar", "", "ẩn / đổi kích thước sidebar (= Ctrl+B)"),
+        ("sticker", "", "mở kho sticker (= F2)"),
+        ("attach", "[đường dẫn]", "gửi tệp / ảnh đính kèm (= F3)"),
+        ("history", "", "tải thêm lịch sử nhóm"),
         ("note", "[xem|sửa text]", "xem/sửa ghi chú hội thoại"),
         ("watch", "[add|rm|list] [kw]", "theo dõi / bỏ từ khóa"),
         ("stats", "", "thống kê hội thoại"),
         ("script", "[tên]", "liệt kê / chạy script per-thread"),
         ("sum", "[câu hỏi]", "tóm tắt / hỏi đáp AI"),
         ("help", "", "hiện trợ giúp này"),
-        ("find", "<từ khóa>", "tìm trong hội thoại (= Ctrl+F)"),
         ("privacy", "[on|off]", "cho phép LLM đọc ảnh/file của thread"),
         ("model", "[số|tên|provider...]", "xem / chọn model LLM"),
         ("provider", "[tên]", "xem / chọn nhà cung cấp LLM"),
@@ -1146,6 +1360,42 @@ impl<'a> TuiApp<'a> {
         let arg = parts.next().unwrap_or("").trim().to_string();
         self.input_text.clear();
         match cmd.as_str() {
+            "sync" => {
+                self.spawn_phone_sync();
+            }
+            "refresh" => {
+                self.spawn_refresh();
+            }
+            "search" => {
+                self.search = arg;
+                self.rebuild_filter();
+                self.search_mode = self.search.is_empty();
+                self.status = if self.search_mode {
+                    "Tìm kiếm: gõ từ khoá, Enter để xong, Esc để xoá".into()
+                } else {
+                    format!("Đang lọc hội thoại: {}", self.search)
+                };
+            }
+            "sidebar" => {
+                self.sidebar = self.sidebar.cycle();
+                self.status = format!("Sidebar: {}", self.sidebar.label());
+            }
+            "sticker" => {
+                self.open_sticker_store();
+            }
+            "attach" => {
+                if arg.is_empty() {
+                    self.prompt = Some(PromptState {
+                        kind: PromptKind::Attachment,
+                        text: String::new(),
+                    });
+                } else {
+                    self.send_attachment(PathBuf::from(arg));
+                }
+            }
+            "history" => {
+                self.spawn_history();
+            }
             "help" => {
                 let lines: Vec<String> = Self::SLASH_COMMANDS
                     .iter()
@@ -1834,11 +2084,127 @@ impl<'a> TuiApp<'a> {
         }
     }
 
+    /// Trigger native phone message sync (Sync V2 -> V1 fallback) in a background task.
+    fn spawn_phone_sync(&mut self) {
+        if self.busy {
+            self.status = "Đang có tác vụ nền chạy…".into();
+            return;
+        }
+        let s = self.session_clone();
+        let mut threads = self.threads.clone();
+        let tx = self.bg_tx.clone();
+        self.busy = true;
+        self.status = "Đang đồng bộ tin nhắn từ điện thoại…".into();
+        tokio::spawn(async move {
+            let poll_state = tokio::sync::Mutex::new(chat::PollState::default());
+            let tx_prog = tx.clone();
+            let res = crate::history_sync::sync_phone_messages(
+                &s,
+                &poll_state,
+                &mut threads,
+                move |_frac, msg| {
+                    let _ = tx_prog.send(BgEvent::SyncStatus(msg));
+                },
+            )
+            .await;
+            match res {
+                Ok((added, synced_threads)) => {
+                    let _ = tx.send(BgEvent::SyncFinished {
+                        added,
+                        threads: synced_threads,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(BgEvent::ActionFailed(format!("Lỗi đồng bộ điện thoại: {e}")));
+                }
+            }
+        });
+    }
+
+    /// Execute a command selected from the `Ctrl+K` / `Ctrl+P` OpenCode command palette.
+    fn run_palette_command(&mut self, id: &str) {
+        self.overlay = Overlay::None;
+        self.palette_query.clear();
+        self.palette_sel = 0;
+        match id {
+            "sync" => self.spawn_phone_sync(),
+            "refresh" => self.spawn_refresh(),
+            "search" => {
+                self.search_mode = true;
+                self.status = "Tìm kiếm: gõ từ khoá, Enter để xong, Esc để xoá".into();
+            }
+            "find" => self.enter_find_mode(),
+            "sidebar" => {
+                self.sidebar = self.sidebar.cycle();
+                self.status = format!("Sidebar: {}", self.sidebar.label());
+            }
+            "filter" => self.cycle_filter(),
+            "sticker" => self.open_sticker_store(),
+            "attach" => {
+                self.prompt = Some(PromptState {
+                    kind: PromptKind::Attachment,
+                    text: String::new(),
+                });
+            }
+            "history" => self.spawn_history(),
+            "unread_clear" => {
+                self.unread.clear();
+                self.status = "Đã xoá thông báo chưa đọc".into();
+            }
+            "help" => {
+                self.overlay = Overlay::Help;
+                self.help_scroll = 0;
+            }
+            "log" => {
+                if logger::is_dev_mode() {
+                    self.overlay = Overlay::Log;
+                    self.log_scroll = 0;
+                } else {
+                    self.status = "Nhật ký chỉ có trong chế độ --dev".into();
+                }
+            }
+            "logout" => {
+                self.confirm = Some(ConfirmAction {
+                    question: "Đăng xuất khỏi tài khoản Zalo này?".into(),
+                    detail: "Session cục bộ sẽ bị xoá.".into(),
+                    kind: ConfirmKind::Logout,
+                    thread_id: String::new(),
+                    msg_id: String::new(),
+                });
+            }
+            _ => {}
+        }
+    }
+
     fn handle_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        // Quick conversation switching from any focus (including the always-ready composer).
+        if mods.contains(KeyModifiers::ALT) {
+            match code {
+                KeyCode::Up => {
+                    self.move_thread(-1);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.move_thread(1);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if mods.contains(KeyModifiers::CONTROL) {
             match code {
                 KeyCode::Char('c') => {
                     self.should_quit = true;
+                    return;
+                }
+                KeyCode::Char('k') | KeyCode::Char('p') => {
+                    if self.overlay == Overlay::CommandPalette {
+                        self.overlay = Overlay::None;
+                    } else {
+                        self.overlay = Overlay::CommandPalette;
+                        self.palette_query.clear();
+                        self.palette_sel = 0;
+                    }
                     return;
                 }
                 KeyCode::Char('f') => {
@@ -1939,6 +2305,42 @@ impl<'a> TuiApp<'a> {
             }
             Overlay::Sticker => {
                 self.handle_sticker_key(code);
+                return;
+            }
+            Overlay::CommandPalette => {
+                let items = filter_palette_commands(&self.palette_query);
+                match code {
+                    KeyCode::Esc => {
+                        self.overlay = Overlay::None;
+                        self.palette_query.clear();
+                        self.palette_sel = 0;
+                    }
+                    KeyCode::Up => {
+                        if !items.is_empty() {
+                            self.palette_sel = self.palette_sel.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down => {
+                        if !items.is_empty() {
+                            self.palette_sel = (self.palette_sel + 1).min(items.len() - 1);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(cmd) = items.get(self.palette_sel.min(items.len().saturating_sub(1))) {
+                            let id = cmd.id;
+                            self.run_palette_command(id);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        self.palette_query.pop();
+                        self.palette_sel = 0;
+                    }
+                    KeyCode::Char(c) if !c.is_control() && !mods.contains(KeyModifiers::CONTROL) => {
+                        self.palette_query.push(c);
+                        self.palette_sel = 0;
+                    }
+                    _ => {}
+                }
                 return;
             }
             Overlay::None => {}
@@ -2175,8 +2577,57 @@ impl<'a> TuiApp<'a> {
         }
     }
 
+    fn select_filtered_pos(&mut self, pos: usize) {
+        if pos >= self.filtered.len() {
+            return;
+        }
+        self.list_state.select(Some(pos));
+        self.selected_thread = self.filtered[pos];
+        self.selected_msg = None;
+        self.follow_tail = true;
+        self.reply_target = None;
+        if let Some(t) = self.threads.get(self.selected_thread) {
+            let tid = t.id.clone();
+            self.unread.remove(&tid);
+        }
+        self.ensure_msg_selection();
+    }
+
     fn handle_mouse(&mut self, m: MouseEvent) {
-        let in_threads = (m.column as usize) < self.threads_width as usize;
+        let col = m.column;
+        let row = m.row;
+
+        // Command palette captures clicks and wheel while open.
+        if self.overlay == Overlay::CommandPalette {
+            let items = filter_palette_commands(&self.palette_query);
+            match m.kind {
+                MouseEventKind::ScrollUp => {
+                    self.palette_sel = self.palette_sel.saturating_sub(1);
+                }
+                MouseEventKind::ScrollDown => {
+                    if !items.is_empty() {
+                        self.palette_sel = (self.palette_sel + 1).min(items.len() - 1);
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if rect_contains(self.palette_list_rect, col, row) {
+                        let idx = (row - self.palette_list_rect.y) as usize;
+                        if let Some(cmd) = items.get(idx) {
+                            let id = cmd.id;
+                            self.run_palette_command(id);
+                        }
+                    } else if !rect_contains(self.palette_modal_rect, col, row) {
+                        self.overlay = Overlay::None;
+                        self.palette_query.clear();
+                        self.palette_sel = 0;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let in_threads = (col as usize) < self.threads_width as usize;
         match m.kind {
             MouseEventKind::ScrollUp => {
                 if in_threads {
@@ -2190,6 +2641,36 @@ impl<'a> TuiApp<'a> {
                     self.move_thread(1);
                 } else {
                     self.scroll_by(3);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if rect_contains(self.threads_header_rect, col, row) {
+                    self.cycle_filter();
+                } else if rect_contains(self.threads_list_rect, col, row) {
+                    let offset = self.list_state.offset();
+                    if let Some(pos) = sidebar_row_to_index(
+                        self.threads_list_rect,
+                        offset,
+                        row,
+                        self.filtered.len(),
+                    ) {
+                        self.select_filtered_pos(pos);
+                        // Keep composer ready after clicking a conversation (OpenCode style).
+                        self.focus = Focus::Input;
+                    }
+                } else if rect_contains(self.input_rect, col, row) {
+                    self.focus = Focus::Input;
+                } else if rect_contains(self.messages_rect, col, row) {
+                    self.focus = Focus::Messages;
+                    let line_idx = self.msg_scroll + (row - self.messages_rect.y) as usize;
+                    if let Some((idx, _)) = self
+                        .msg_ranges
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (s, e))| line_idx >= *s && line_idx < *e)
+                    {
+                        self.selected_msg = Some(idx);
+                    }
                 }
             }
             _ => {}
@@ -2338,6 +2819,23 @@ impl<'a> TuiApp<'a> {
                         self.save_threads_cache_prod();
                         self.persist_async();
                     }
+                }
+                BgEvent::SyncStatus(msg) => {
+                    self.status = msg;
+                }
+                BgEvent::SyncFinished { added, threads } => {
+                    self.busy = false;
+                    if let Some(ref st) = self.store {
+                        let _ = st.hydrate_threads(&mut self.threads, 200);
+                    }
+                    self.rebuild_filter();
+                    self.status = format!(
+                        "Đồng bộ xong (+{added} tin · {threads} hội thoại)"
+                    );
+                }
+                BgEvent::WsFrameReceived => {
+                    // Refresh preview/messages when a real-time chat frame arrives over WS.
+                    self.spawn_poll();
                 }
                 BgEvent::PollFailed(err) => {
                     self.poll_inflight = false;
@@ -2523,6 +3021,19 @@ async fn run_loop(
             }
         });
     }
+    // Spawn native real-time WebSocket transport; HTTP polling becomes an offline fallback.
+    {
+        let s_ws = app.session_clone();
+        let tx_ws = app.bg_tx.clone();
+        tokio::spawn(async move {
+            let mut rx = crate::socket::spawn(s_ws);
+            while let Some(ev) = rx.recv().await {
+                if ev.is_chat_ish() {
+                    let _ = tx_ws.send(BgEvent::WsFrameReceived);
+                }
+            }
+        });
+    }
     let mut last_poll = std::time::Instant::now();
 
     while !app.should_quit {
@@ -2535,11 +3046,15 @@ async fn run_loop(
                     app.handle_key(key.code, key.modifiers);
                 }
                 Event::Mouse(m) => app.handle_mouse(m),
+                Event::Resize(_, _) => {
+                    // Force a clean repaint on terminal resize to prevent Windows ConPTY artifacts.
+                    let _ = terminal.clear();
+                }
                 _ => {}
             }
         }
 
-        if last_poll.elapsed() >= Duration::from_secs(POLL_SECS) {
+        if !crate::socket::is_connected() && last_poll.elapsed() >= Duration::from_secs(POLL_SECS) {
             last_poll = std::time::Instant::now();
             app.spawn_poll();
         }
@@ -2677,8 +3192,32 @@ fn spinner_frame() -> &'static str {
     SPINNER_FRAMES[((ms / 100) % SPINNER_FRAMES.len() as u128) as usize]
 }
 
+/// Strip wide/non-BMP emoji and zero-width joiners that break column alignment on Windows ConPTY.
+fn tui_safe_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\u{200B}'..='\u{200F}' | '\u{FE0E}' | '\u{FE0F}' | '\r') {
+            continue;
+        }
+        if ch == '\n' || ch == '\t' {
+            out.push(' ');
+        } else if (ch as u32) > 0xFFFF || matches!(ch, '\u{2600}'..='\u{27BF}') {
+            // Skip 2-cell pictographs/emoji in terminal chrome/preview to prevent border drift.
+            continue;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
     let size = f.area();
+    // Fill entire canvas with OpenCode base background to eliminate ConPTY ghost glyphs.
+    f.render_widget(
+        Block::default().style(Style::default().bg(theme::BG)),
+        size,
+    );
     // Animated boot overlay (~1.4s, any key skips).
     if !app.boot_done {
         if app.boot_at.elapsed() < std::time::Duration::from_millis(1400) {
@@ -2691,9 +3230,9 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(2),
             Constraint::Min(8),
-            Constraint::Length(3),
+            Constraint::Length(1),
         ])
         .split(size);
 
@@ -2705,66 +3244,52 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
             if l.display_name.is_empty() {
                 format!("UIN: {}", l.uin)
             } else {
-                format!("{} (UIN: {})", l.display_name, l.uin)
+                format!("{} ({})", l.display_name, l.uin)
             }
         })
         .unwrap_or_else(|| "Chưa đăng nhập".into());
-
-    let mode_span = if logger::is_dev_mode() {
-        Span::styled(
-            " [DEV] ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(
-            " [PROD] ",
-            Style::default().fg(Color::White).bg(Color::Green),
-        )
-    };
 
     let total_unread: usize = app.unread.values().sum();
     let mut header_spans = vec![
         Span::styled(
             " ctdozlite ",
             Style::default()
-                .fg(Color::Cyan)
+                .fg(theme::ACCENT)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("| Tài khoản: "),
+        Span::styled(" | ", Style::default().fg(theme::BORDER)),
         Span::styled(
-            user_name,
+            tui_safe_text(&user_name),
             Style::default()
-                .fg(Color::White)
+                .fg(theme::TEXT)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" | Chưa đọc: "),
+        Span::styled(" | ", Style::default().fg(theme::BORDER)),
         Span::styled(
-            total_unread.to_string(),
-            Style::default()
-                .fg(Color::LightRed)
-                .add_modifier(Modifier::BOLD),
+            format!("Chưa đọc: {total_unread}"),
+            Style::default().fg(if total_unread > 0 {
+                theme::WARN
+            } else {
+                theme::MUTED
+            }),
         ),
-        Span::raw(" | "),
-        Span::styled(&app.status, Style::default().fg(Color::Yellow)),
-        Span::raw(" "),
-        mode_span,
+        Span::styled(" | ", Style::default().fg(theme::BORDER)),
+        Span::styled(tui_safe_text(&app.status), Style::default().fg(theme::MUTED)),
     ];
     if app.poll_inflight || app.busy {
         header_spans.push(Span::styled(
-            format!(" [{} đang cập nhật] ", spinner_frame()),
-            Style::default().fg(Color::Yellow),
+            " [đang cập nhật]",
+            Style::default().fg(theme::WARN),
         ));
     }
 
     let header = Paragraph::new(Line::from(header_spans))
+        .style(Style::default().bg(theme::PANEL))
         .block(
             Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Cyan)),
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(theme::BORDER))
+                .style(Style::default().bg(theme::PANEL)),
         )
         .alignment(Alignment::Left);
     f.render_widget(header, chunks[0]);
@@ -2806,14 +3331,14 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
         .map(|(pos, &i)| {
             let t = &app.threads[i];
             let is_sel = Some(pos) == selected_pos;
-            let tag = if t.name.contains("Cloud") {
-                "[Cloud] "
+            let badge = if t.name.starts_with("Cloud của tôi") {
+                " [C]"
             } else if t.is_group {
-                "[Group] "
+                " [G]"
             } else {
-                "[User]  "
+                ""
             };
-            let cursor = if is_sel { "▶ " } else { "  " };
+            let cursor = if is_sel { "> " } else { "  " };
             let name_style = if is_sel {
                 Style::default()
                     .fg(theme::ACCENT)
@@ -2821,38 +3346,47 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
             } else {
                 Style::default().fg(theme::TEXT)
             };
-            let max_preview = list_inner_w.saturating_sub(7).max(10);
-            let preview_text = if t.preview.is_empty() {
+            let clean_preview = tui_safe_text(&t.preview);
+            let max_preview = list_inner_w.saturating_sub(3).max(10);
+            let preview_text = if clean_preview.trim().is_empty() {
                 "- chưa có tin nhắn -".to_string()
-            } else if t.preview.chars().count() > max_preview {
-                let p = t
-                    .preview
+            } else if clean_preview.chars().count() > max_preview {
+                let p = clean_preview
                     .chars()
-                    .take(max_preview.saturating_sub(1))
+                    .take(max_preview.saturating_sub(3))
                     .collect::<String>();
-                format!("{p}…")
+                format!("{p}...")
             } else {
-                t.preview.clone()
+                clean_preview
             };
-            let max_name = list_inner_w.saturating_sub(18).max(8);
-            let disp_name = if t.name.chars().count() > max_name {
+            let clean_name = tui_safe_text(&t.name);
+            let reserve = badge.len() + t.time.len() + 6;
+            let max_name = list_inner_w.saturating_sub(reserve).max(8);
+            let disp_name = if clean_name.chars().count() > max_name {
                 format!(
-                    "{}…",
-                    t.name
+                    "{}...",
+                    clean_name
                         .chars()
-                        .take(max_name.saturating_sub(1))
+                        .take(max_name.saturating_sub(3))
                         .collect::<String>()
                 )
             } else {
-                t.name.clone()
+                clean_name
             };
             let mut line1 = vec![
-                Span::raw(cursor),
-                Span::styled(tag, Style::default().fg(theme::MUTED)),
+                Span::styled(
+                    cursor,
+                    Style::default().fg(if is_sel { theme::ACCENT } else { theme::MUTED }),
+                ),
                 Span::styled(disp_name, name_style),
-                Span::raw(" "),
-                Span::styled(t.time.clone(), Style::default().fg(theme::MUTED)),
             ];
+            if !badge.is_empty() {
+                line1.push(Span::styled(badge, Style::default().fg(theme::MUTED)));
+            }
+            if !t.time.is_empty() {
+                line1.push(Span::raw(" "));
+                line1.push(Span::styled(t.time.clone(), Style::default().fg(theme::MUTED)));
+            }
             if let Some(n) = app.unread.get(&t.id).copied().filter(|n| *n > 0) {
                 line1.push(Span::raw(" "));
                 line1.push(Span::styled(
@@ -2864,7 +3398,7 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
                 ));
             }
             let line2 = Line::from(vec![
-                Span::raw("    "),
+                Span::raw("  "),
                 Span::styled(
                     preview_text,
                     if is_sel {
@@ -2914,62 +3448,131 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
         Style::default().fg(theme::BORDER)
     };
 
-    let threads_list = List::new(thread_items)
+    if app.sidebar != SidebarMode::Hidden {
+        let brand_h = sidebar_brand_height(body_chunks[0].width, body_chunks[0].height);
+        let side_parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(2),
+                Constraint::Min(3),
+                Constraint::Length(brand_h),
+            ])
+            .split(body_chunks[0]);
+        app.threads_header_rect = side_parts[0];
+        app.threads_list_rect = side_parts[1];
+
+        let side_header = Paragraph::new(Line::from(Span::styled(
+            threads_title,
+            Style::default()
+                .fg(if threads_focused {
+                    theme::ACCENT
+                } else {
+                    theme::MUTED
+                })
+                .add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::default().bg(theme::PANEL))
         .block(
             Block::default()
-                .title(threads_title)
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(threads_border_style),
-        )
-        .highlight_style(
-            Style::default()
-                .bg(Color::Rgb(25, 40, 65))
-                .add_modifier(Modifier::BOLD),
+                .borders(Borders::BOTTOM | Borders::RIGHT)
+                .border_style(threads_border_style)
+                .style(Style::default().bg(theme::PANEL)),
         );
-    if app.sidebar != SidebarMode::Hidden {
-        f.render_stateful_widget(threads_list, body_chunks[0], &mut app.list_state);
+        f.render_widget(side_header, side_parts[0]);
+
+        let threads_list = List::new(thread_items)
+            .style(Style::default().bg(theme::PANEL))
+            .block(
+                Block::default()
+                    .borders(Borders::RIGHT)
+                    .border_style(threads_border_style)
+                    .style(Style::default().bg(theme::PANEL)),
+            )
+            .highlight_style(
+                Style::default()
+                    .bg(theme::ACCENT_DIM)
+                    .add_modifier(Modifier::BOLD),
+            );
+        f.render_stateful_widget(threads_list, side_parts[1], &mut app.list_state);
+
+        if brand_h >= 5 {
+            let logo_lines: Vec<Line> = SIDEBAR_ASCII_LOGO
+                .iter()
+                .map(|row| {
+                    Line::from(Span::styled(
+                        format!(" {row}"),
+                        Style::default().fg(theme::MUTED),
+                    ))
+                })
+                .collect();
+            let brand = Paragraph::new(logo_lines)
+                .style(Style::default().bg(theme::PANEL))
+                .block(
+                    Block::default()
+                        .borders(Borders::TOP | Borders::RIGHT)
+                        .border_style(Style::default().fg(theme::BORDER))
+                        .style(Style::default().bg(theme::PANEL)),
+                );
+            f.render_widget(brand, side_parts[2]);
+        } else if brand_h >= 2 {
+            let brand = Paragraph::new(Line::from(Span::styled(
+                " ctdozlite",
+                Style::default()
+                    .fg(theme::MUTED)
+                    .add_modifier(Modifier::BOLD),
+            )))
+            .style(Style::default().bg(theme::PANEL))
+            .block(
+                Block::default()
+                    .borders(Borders::TOP | Borders::RIGHT)
+                    .border_style(Style::default().fg(theme::BORDER))
+                    .style(Style::default().bg(theme::PANEL)),
+            );
+            f.render_widget(brand, side_parts[2]);
+        }
+    } else {
+        app.threads_header_rect = Rect::default();
+        app.threads_list_rect = Rect::default();
     }
 
-    // 2b. Right column: contact header, messages, reply bar, input
+    // 2b. Right column: flat contact header, borderless messages canvas, reply bar, rounded composer
     let reply_h = if app.reply_target.is_some() { 2 } else { 0 };
     let chat_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(2),
             Constraint::Min(4),
             Constraint::Length(reply_h),
             Constraint::Length(3),
         ])
         .split(body_chunks[1]);
 
-    let (name, id, is_group, msg_count) = match app.threads.get(app.selected_thread) {
+    let (name, _id, is_group, msg_count) = match app.threads.get(app.selected_thread) {
         Some(t) => (t.name.clone(), t.id.clone(), t.is_group, t.messages.len()),
         None => ("Chưa chọn hội thoại".to_string(), String::new(), false, 0),
     };
     let kind = if is_group { "Nhóm" } else { "Cá nhân" };
     let chat_header = Paragraph::new(Line::from(vec![
         Span::styled(
-            format!(" {name} "),
+            format!(" {} ", tui_safe_text(&name)),
             Style::default()
-                .fg(theme::ACCENT)
+                .fg(theme::TEXT)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("[{kind}] "), Style::default().fg(Color::DarkGray)),
-        Span::raw("| ID: "),
-        Span::styled(id, Style::default().fg(Color::DarkGray)),
-        Span::raw(format!(" | {msg_count} tin | ")),
+        Span::styled(format!("[{kind}]"), Style::default().fg(theme::MUTED)),
+        Span::styled(format!("  |  {msg_count} tin  |  "), Style::default().fg(theme::MUTED)),
         if app.follow_tail {
-            Span::styled("theo dõi cuối", Style::default().fg(Color::Green))
+            Span::styled("trực tiếp", Style::default().fg(theme::OK))
         } else {
-            Span::styled("đang xem lịch sử", Style::default().fg(Color::Yellow))
+            Span::styled("xem lịch sử", Style::default().fg(theme::WARN))
         },
     ]))
+    .style(Style::default().bg(theme::BG))
     .block(
         Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray)),
+            .borders(Borders::BOTTOM)
+            .border_style(Style::default().fg(theme::BORDER))
+            .style(Style::default().bg(theme::BG)),
     );
     f.render_widget(chat_header, chat_chunks[0]);
 
@@ -2977,8 +3580,10 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
         app.ensure_msg_selection();
     }
 
+    app.messages_rect = chat_chunks[1];
+    app.input_rect = chat_chunks[3];
     let inner_w = chat_chunks[1].width.saturating_sub(2) as usize;
-    let inner_h = chat_chunks[1].height.saturating_sub(2) as usize;
+    let inner_h = chat_chunks[1].height as usize;
     let highlight = app.focus == Focus::Messages;
     let (lines, ranges) = match app.threads.get(app.selected_thread) {
         Some(t) => {
@@ -3006,7 +3611,7 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
     app.msg_ranges = ranges;
     app.chat_view_h = inner_h;
 
-    let pct = if lines.len() <= inner_h {
+    let _pct = if lines.len() <= inner_h {
         format!("100%")
     } else {
         format!(
@@ -3015,30 +3620,13 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
         )
     };
 
-    let chat_border_style = if app.focus == Focus::Messages {
-        Style::default()
-            .fg(theme::ACCENT)
-            .add_modifier(Modifier::BOLD)
+    let _chat_border_style = if app.focus == Focus::Messages {
+        Style::default().fg(theme::ACCENT)
     } else {
         Style::default().fg(theme::BORDER)
     };
     let chat_body = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .title(if app.find_query.is_empty() {
-                    format!(" Nội dung tin nhắn [{pct}] ")
-                } else {
-                    format!(
-                        " Tìm '{}' ({}/{}) [{pct}] ",
-                        app.find_query,
-                        if app.find_hits.is_empty() { 0 } else { app.find_pos + 1 },
-                        app.find_hits.len()
-                    )
-                })
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(chat_border_style),
-        )
+        .style(Style::default().bg(theme::BG))
         .scroll(((app.msg_scroll.min(u16::MAX as usize)) as u16, 0));
     f.render_widget(chat_body, chat_chunks[1]);
 
@@ -3065,9 +3653,9 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
     }
 
     let input_title = if app.focus == Focus::Input {
-        " Soạn tin nhắn: [ĐANG GÕ] (Enter: Gửi | Esc: Lùi | Ctrl+X: Huỷ trả lời) "
+        " Nhập tin nhắn hoặc /lệnh (Enter: Gửi) "
     } else {
-        " Soạn tin nhắn: [Tab để nhập] "
+        " Tab để gõ tin nhắn "
     };
     let input_border_style = if app.focus == Focus::Input {
         Style::default()
@@ -3126,67 +3714,62 @@ fn ui_draw(f: &mut Frame, app: &mut TuiApp<'_>) {
     } else {
         app.input_text.clone()
     };
-    let input_widget = Paragraph::new(format!(" {visible_input}{cursor}")).block(
-        Block::default()
-            .title(input_title)
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(input_border_style),
-    );
+    let input_widget = Paragraph::new(format!(" > {visible_input}{cursor}"))
+        .style(Style::default().fg(theme::TEXT).bg(theme::PANEL))
+        .block(
+            Block::default()
+                .title(input_title)
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(input_border_style)
+                .style(Style::default().bg(theme::PANEL)),
+        );
     f.render_widget(input_widget, chat_chunks[3]);
 
-    // 3. Footer: single context line (F1 opens the full help overlay).
+    // 3. Footer: flat 1-row OpenCode bar with WS status and core shortcuts (no AI model clutter).
     let hint = match app.focus {
-        Focus::Threads => "[↑↓] chọn · [Enter] xem · [/] tìm · [r] mới · [Ctrl+B] panel · [F1] phím tắt · [q] thoát",
-        Focus::Messages => "[↑↓] tin · [Enter] soạn · [Ctrl+F] tìm · [y] trả lời · [Ctrl+B] panel · [F1] phím tắt",
-        Focus::Input => "[Enter] gửi · [Esc] lùi · [Tab] vùng · gõ / xem lệnh console",
+        Focus::Input => "Ctrl+K Lệnh  |  Alt+Up/Down Đổi chat  |  / Lệnh nhanh  |  Ctrl+B Sidebar  |  Ctrl+C Thoát",
+        Focus::Threads => "Ctrl+K Lệnh  |  Up/Down Chọn  |  Enter Soạn  |  / Tìm  |  Ctrl+B Sidebar  |  Ctrl+C Thoát",
+        Focus::Messages => "Ctrl+K Lệnh  |  Up/Down Tin  |  Enter Soạn  |  y Trả lời  |  Ctrl+F Tìm  |  Ctrl+C Thoát",
     };
     let footer_line = if app.search_mode {
         Line::from(vec![
-            Span::styled("Tìm: ", Style::default().fg(theme::ACCENT)),
+            Span::styled(" Tìm: ", Style::default().fg(theme::ACCENT)),
             Span::styled(
                 format!("{}_", app.search),
                 Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" (Enter xong · Esc xoá)", Style::default().fg(theme::MUTED)),
+            Span::styled("  (Enter xong · Esc xoá)", Style::default().fg(theme::MUTED)),
         ])
     } else if app.find_mode {
         Line::from(vec![
-            Span::styled("Tìm trong chat: ", Style::default().fg(theme::ACCENT)),
+            Span::styled(" Tìm trong chat: ", Style::default().fg(theme::ACCENT)),
             Span::styled(
-                format!("{}_{}", app.find_query, ""),
+                format!("{}_", app.find_query),
                 Style::default().fg(theme::TEXT).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" (n/N nhảy · Esc thoát)", Style::default().fg(theme::MUTED)),
+            Span::styled("  (n/N nhảy · Esc thoát)", Style::default().fg(theme::MUTED)),
         ])
     } else {
+        let ws_live = crate::socket::is_connected();
         Line::from(vec![
+            Span::styled(
+                if ws_live { " [WS] " } else { " [HTTP] " },
+                Style::default()
+                    .fg(if ws_live { theme::OK } else { theme::WARN })
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(hint, Style::default().fg(theme::MUTED)),
-            Span::raw(" "),
         ])
     };
-    // Prepend model indicator: `🤖 source/model`.
-    let footer_line = {
-        let mut spans = vec![
-            Span::styled("🤖 ", Style::default().fg(theme::ACCENT)),
-            Span::styled(app.model_label().to_string(), Style::default().fg(theme::TEXT)),
-            Span::styled(" · ", Style::default().fg(theme::MUTED)),
-        ];
-        spans.extend(footer_line.spans);
-        Line::from(spans)
-    };
-    let footer = Paragraph::new(footer_line).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme::BORDER)),
-    );
+    let footer = Paragraph::new(footer_line).style(Style::default().bg(theme::PANEL));
     f.render_widget(footer, chunks[2]);
 
     match app.overlay {
         Overlay::Help => render_help(f, size, app.help_scroll),
         Overlay::Log => render_log_modal(f, size, app.log_scroll),
         Overlay::Sticker => render_sticker_overlay(f, size, app),
+        Overlay::CommandPalette => render_command_palette(f, size, app),
         Overlay::None => {}
     }
     if let Some(action) = &app.confirm {
@@ -3253,18 +3836,18 @@ fn attachment_lines(m: &crate::chat::ChatMessage) -> Vec<(String, Option<String>
     let is_img = m.text.trim().starts_with("[Hình ảnh")
         || m.link_src.as_deref() == Some("Hình ảnh Zalo");
     if m.sticker_id.unwrap_or(0) > 0 {
-        v.push((format!("🙂 Nhãn dán #{}", m.sticker_id.unwrap_or(0)), None));
+        v.push((format!("[Sticker #{}]", m.sticker_id.unwrap_or(0)), None));
     } else if is_img {
-        let label = if fname.is_empty() { "Ảnh".into() } else { format!("Ảnh · {fname}") };
-        v.push((format!("🖼 {label}  [o mở]"), url));
+        let label = if fname.is_empty() { "Ảnh".into() } else { format!("Ảnh - {}", tui_safe_text(&fname)) };
+        v.push((format!("[Ảnh] {label}  [o mở]"), url));
     } else if m.text.trim().starts_with("[Video") || m.text.trim().starts_with("[video") {
-        v.push((format!("🎬 Video{}  [o mở]", if fname.is_empty() { String::new() } else { format!(" · {fname}") }), url));
+        v.push((format!("[Video]{}  [o mở]", if fname.is_empty() { String::new() } else { format!(" - {}", tui_safe_text(&fname)) }), url));
     } else if m.text.trim().starts_with("[File") || m.text.trim().starts_with("[Tài liệu") {
-        v.push((format!("📎 Tệp{}  [o mở]", if fname.is_empty() { String::new() } else { format!(" · {fname}") }), url));
+        v.push((format!("[Tệp]{}  [o mở]", if fname.is_empty() { String::new() } else { format!(" - {}", tui_safe_text(&fname)) }), url));
     } else if has_url && !m.link_url.as_deref().unwrap_or("").contains("zdn.vn") {
         // generic link attachment (non-image CDN): show title + url line
-        let label = if fname.is_empty() { "Liên kết".into() } else { fname };
-        v.push((format!("🔗 {label}"), url));
+        let label = if fname.is_empty() { "Liên kết".into() } else { tui_safe_text(&fname) };
+        v.push((format!("[Link] {label}"), url));
     }
     let _ = has_url;
     v
@@ -3316,12 +3899,16 @@ fn build_chat_lines(
 
         let sender_name = if m.is_outgoing {
             "Tôi".to_string()
+        } else if !thread.is_group
+            && (m.sender.trim().is_empty() || m.sender.starts_with("Hội thoại "))
+        {
+            tui_safe_text(&thread.name)
         } else if !m.sender.trim().is_empty() {
-            m.sender.clone()
+            tui_safe_text(&m.sender)
         } else if thread.is_group {
             "Thành viên".to_string()
         } else {
-            thread.name.clone()
+            tui_safe_text(&thread.name)
         };
         let time_disp = if m.time.is_empty() {
             "--:--".to_string()
@@ -3371,7 +3958,7 @@ fn build_chat_lines(
         let mut body = if m.sticker_id.unwrap_or(0) > 0 {
             format!("[Nhãn dán #{}]", m.sticker_id.unwrap_or(0))
         } else {
-            m.text.clone()
+            tui_safe_text(&m.text)
         };
         if let Some(url) = &m.link_url {
             if !url.is_empty() && !body.contains(url.as_str()) {
@@ -3935,6 +4522,103 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt: &PromptState) {
         )
         .wrap(Wrap { trim: true });
     f.render_widget(paragraph, modal_area);
+}
+
+/// Render the centered OpenCode-style `Ctrl+K` / `Ctrl+P` fuzzy command palette.
+fn render_command_palette(f: &mut Frame, area: Rect, app: &mut TuiApp) {
+    let modal = centered_rect(64, 60, area);
+    app.palette_modal_rect = modal;
+    f.render_widget(Clear, modal);
+
+    let outer = Block::default()
+        .title(" Lệnh nhanh (Ctrl+K · ↑↓ chọn · Enter chạy · Esc đóng) ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::ACCENT))
+        .style(Style::default().bg(theme::PANEL));
+    let inner = outer.inner(modal);
+    f.render_widget(outer, modal);
+
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(3)])
+        .split(inner);
+    app.palette_list_rect = parts[1];
+
+    let query_line = Line::from(vec![
+        Span::styled(
+            " > ",
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if app.palette_query.is_empty() {
+                "Gõ tên lệnh (vd: sync, sidebar, tìm, sticker)...".to_string()
+            } else {
+                format!("{}_", app.palette_query)
+            },
+            Style::default().fg(if app.palette_query.is_empty() {
+                theme::MUTED
+            } else {
+                theme::TEXT
+            }),
+        ),
+    ]);
+    f.render_widget(
+        Paragraph::new(query_line).block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(theme::BORDER)),
+        ),
+        parts[0],
+    );
+
+    let items = filter_palette_commands(&app.palette_query);
+    if items.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " Không tìm thấy lệnh phù hợp",
+                Style::default().fg(theme::MUTED),
+            ))),
+            parts[1],
+        );
+        return;
+    }
+
+    let sel = app.palette_sel.min(items.len() - 1);
+    let rows: Vec<ListItem> = items
+        .iter()
+        .enumerate()
+        .map(|(i, cmd)| {
+            let active = i == sel;
+            let row_bg = if active {
+                theme::ACCENT_DIM
+            } else {
+                theme::PANEL
+            };
+            let label_style = if active {
+                Style::default()
+                    .fg(theme::TEXT)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme::TEXT).bg(row_bg)
+            };
+            let badge_style = Style::default()
+                .fg(if active { theme::ACCENT } else { theme::MUTED })
+                .bg(row_bg);
+            let mut spans = vec![
+                Span::styled(if active { " ▸ " } else { "   " }, badge_style),
+                Span::styled(cmd.label, label_style),
+            ];
+            if !cmd.shortcut.is_empty() {
+                spans.push(Span::styled(format!("  [{}]", cmd.shortcut), badge_style));
+            }
+            ListItem::new(Line::from(spans)).style(Style::default().bg(row_bg))
+        })
+        .collect();
+    f.render_widget(List::new(rows), parts[1]);
 }
 
 fn render_log_modal(f: &mut Frame, area: Rect, scroll: usize) {

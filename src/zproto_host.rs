@@ -31,7 +31,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use anyhow::{Result, anyhow};
+use sha2::{Digest, Sha256};
 use wasmtime::{Caller, Engine, Extern, Func, Instance, Linker, Memory, Module, Store, Val};
+
+static COMPILED_MODULE: Mutex<Option<([u8; 32], Module)>> = Mutex::new(None);
 
 // WASM location (same order as scripts/sync_v2_helper.js findWasm)
 
@@ -830,9 +833,22 @@ impl ZprotoHost {
     /// # Errors
     /// Returns an error when the bytes are not a compatible libzproto module.
     pub fn load_from_bytes(bytes: &[u8]) -> Result<Self> {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let module = {
+            let mut cache = COMPILED_MODULE
+                .lock()
+                .map_err(|_| anyhow!("compiled zproto module cache lock poisoned"))?;
+            match cache.as_ref() {
+                Some((cached_digest, module)) if *cached_digest == digest => module.clone(),
+                _ => {
+                    let module = Module::new(&ENGINE, bytes)?;
+                    *cache = Some((digest, module.clone()));
+                    module
+                }
+            }
+        };
         let mut linker = Linker::<HostState>::new(&ENGINE);
         add_imports(&mut linker)?;
-        let module = Module::new(&ENGINE, bytes)?;
         let mut store = Store::new(&ENGINE, HostState::new());
         let instance = linker.instantiate(&mut store, &module)?;
         let memory = instance

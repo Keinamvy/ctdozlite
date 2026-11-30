@@ -57,6 +57,22 @@ pub(crate) fn contrast_ratio(c1: Color32, c2: Color32) -> f32 {
 }
 
 impl ThemePalette {
+    pub(super) fn soft_tint(&self, accent: Color32) -> Color32 {
+        accent.gamma_multiply(if self.is_dark { 0.14 } else { 0.08 })
+    }
+
+    pub(super) fn soft_stroke(&self, accent: Color32) -> Color32 {
+        accent.gamma_multiply(if self.is_dark { 0.42 } else { 0.30 })
+    }
+
+    pub(super) fn stranger_fg(&self) -> Color32 {
+        if self.is_dark {
+            Color32::from_rgb(251, 146, 60)
+        } else {
+            Color32::from_rgb(180, 60, 10)
+        }
+    }
+
     pub(super) fn dark() -> Self {
         // Atom One Dark + WCAG 2.1 AA compliant contrast tokens (>= 4.5:1)
         Self {
@@ -154,9 +170,7 @@ impl ThemePalette {
         visuals.faint_bg_color = self.bg_hover;
         visuals.override_text_color = Some(self.text_primary);
         visuals.widgets.noninteractive.weak_bg_fill = self.bg_app;
-        visuals.selection.bg_fill =
-            self.primary
-                .linear_multiply(if self.is_dark { 0.45 } else { 0.22 });
+        visuals.selection.bg_fill = self.bg_selected;
         visuals.selection.stroke = Stroke::new(1.5_f32, self.primary);
 
         let r = Rounding::same(8.0);
@@ -177,11 +191,26 @@ impl ThemePalette {
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, self.text_primary);
         visuals.widgets.hovered.rounding = r;
 
-        visuals.widgets.active.bg_fill = self.primary;
-        visuals.widgets.active.weak_bg_fill = self.primary;
+        visuals.widgets.active.bg_fill = self.bg_selected;
+        visuals.widgets.active.weak_bg_fill = self.bg_selected;
         visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, self.primary);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, self.primary_fg);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, self.text_primary);
         visuals.widgets.active.rounding = r;
+
+        visuals.widgets.open.bg_fill = self.bg_hover;
+        visuals.widgets.open.weak_bg_fill = self.bg_hover;
+        visuals.widgets.open.bg_stroke = Stroke::new(1.2_f32, self.primary);
+        visuals.widgets.open.fg_stroke = Stroke::new(1.2_f32, self.text_primary);
+        visuals.widgets.open.rounding = r;
+
+        visuals.menu_rounding = Rounding::same(10.0);
+        visuals.window_stroke = Stroke::new(1.0_f32, self.border);
+        visuals.popup_shadow = egui::epaint::Shadow {
+            offset: Vec2::new(0.0, 6.0),
+            blur: 18.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(if self.is_dark { 130 } else { 32 }),
+        };
 
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
         style.spacing.button_padding = Vec2::new(10.0, 6.0);
@@ -1690,4 +1719,118 @@ fn use_bundled_emoji_font(fonts: &mut egui::FontDefinitions) {
             *name = EMOJI_FONT.to_owned();
         }
     }
+}
+
+pub(super) fn style_context_menu(ui: &mut egui::Ui, pal: &ThemePalette, width: f32) {
+    ui.set_width(width);
+    ui.set_min_width(width);
+    ui.set_max_width(width);
+    ui.spacing_mut().item_spacing = Vec2::new(0.0, 1.0);
+    ui.spacing_mut().button_padding = Vec2::new(8.0, 4.0);
+    ui.spacing_mut().interact_size.y = 28.0;
+    let v = ui.visuals_mut();
+    let r = Rounding::same(6.0);
+    v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    v.widgets.hovered.weak_bg_fill = pal.bg_hover;
+    v.widgets.hovered.bg_stroke = Stroke::NONE;
+    v.widgets.hovered.rounding = r;
+    v.widgets.open.weak_bg_fill = pal.bg_selected;
+    v.widgets.open.bg_stroke = Stroke::NONE;
+    v.widgets.open.rounding = r;
+    v.widgets.active.weak_bg_fill = pal.bg_selected;
+    v.widgets.active.bg_stroke = Stroke::NONE;
+    v.widgets.active.rounding = r;
+}
+
+pub(super) fn context_menu_item(
+    ui: &mut egui::Ui,
+    icon: Option<&str>,
+    label: &str,
+    pal: &ThemePalette,
+    is_danger: bool,
+) -> egui::Response {
+    let w = ui.available_width().clamp(120.0, ui.max_rect().width().max(120.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    if resp.hovered() {
+        let fill = if is_danger {
+            pal.soft_tint(pal.danger)
+        } else {
+            pal.bg_hover
+        };
+        ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
+    }
+    let text_col = if is_danger {
+        pal.danger_text
+    } else {
+        pal.text_primary
+    };
+    let text_x = if let Some(ic) = icon {
+        let ic_col = if is_danger {
+            pal.danger_text
+        } else {
+            pal.text_secondary
+        };
+        draw_lucide_icon(
+            ui.painter(),
+            Pos2::new(rect.left() + 14.0, rect.center().y),
+            ic,
+            13.0,
+            ic_col,
+        );
+        rect.left() + 29.0
+    } else {
+        rect.left() + 10.0
+    };
+    ui.painter().text(
+        Pos2::new(text_x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        text_col,
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+pub(super) fn context_menu_color_dot_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    dot_col: Color32,
+    checked: bool,
+    pal: &ThemePalette,
+) -> egui::Response {
+    let w = ui.available_width().clamp(120.0, ui.max_rect().width().max(120.0));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    if checked || resp.hovered() {
+        let fill = if checked { pal.bg_selected } else { pal.bg_hover };
+        ui.painter().rect_filled(rect, Rounding::same(6.0), fill);
+    }
+    ui.painter()
+        .circle_filled(Pos2::new(rect.left() + 13.0, rect.center().y), 4.0, dot_col);
+    ui.painter().text(
+        Pos2::new(rect.left() + 26.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        pal.text_primary,
+    );
+    if checked {
+        draw_lucide_icon(
+            ui.painter(),
+            Pos2::new(rect.right() - 12.0, rect.center().y),
+            lucide::CHECK,
+            12.0,
+            pal.primary,
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+pub(super) fn context_menu_divider(ui: &mut egui::Ui, pal: &ThemePalette) {
+    let w = ui.available_width().clamp(100.0, ui.max_rect().width().max(100.0));
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 6.0), Sense::hover());
+    let y = rect.center().y;
+    ui.painter().line_segment(
+        [Pos2::new(rect.left() + 6.0, y), Pos2::new(rect.right() - 6.0, y)],
+        Stroke::new(1.0_f32, pal.border),
+    );
 }
