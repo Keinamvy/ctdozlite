@@ -2097,30 +2097,86 @@ fn parse_partition(buf: &[u8]) -> Option<ParsedProtoPartition> {
     Some(part)
 }
 
-/// Giải nén payload Sync V2 tự nhận dạng: zstd (28 b5 2f fd) / gzip (1f 8b) /
-/// zlib (78 xx) / raw. Không bao giờ fail — trả nguyên bytes khi không nhận ra.
-pub fn decompress_sync_payload(buf: &[u8]) -> Vec<u8> {
+/// Maximum decompressed size allowed for a single Sync V2 payload (64 MiB).
+pub const MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_bounded_stream<R: std::io::Read>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Option<usize>> {
     use std::io::Read;
-    if buf.len() >= 4 && buf[0] == 0x28 && buf[1] == 0xb5 && buf[2] == 0x2f && buf[3] == 0xfd {
-        if let Ok(d) = zstd::decode_all(std::io::Cursor::new(buf)) {
-            return d;
+
+    let cap = (max_bytes as u64).saturating_add(1);
+    let mut out = Vec::new();
+    match reader.by_ref().take(cap).read_to_end(&mut out) {
+        Ok(_) => {
+            if out.len() > max_bytes {
+                Err(Some(max_bytes))
+            } else {
+                Ok(out)
+            }
         }
-        return buf.to_vec();
+        Err(_) => Err(None),
+    }
+}
+
+/// Giải nén payload Sync V2 tự nhận dạng: zstd (`28 b5 2f fd`) / gzip (`1f 8b`) /
+/// zlib (`78 xx`) / raw với giới hạn dung lượng đầu ra `max_bytes` để chặn decompression bomb.
+/// Trả về `Err` khi payload nén vượt quá `max_bytes`.
+pub fn try_decompress_sync_payload_with_limit(
+    buf: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if buf.len() >= 4 && buf[0] == 0x28 && buf[1] == 0xb5 && buf[2] == 0x2f && buf[3] == 0xfd {
+        if let Ok(decoder) = zstd::stream::read::Decoder::new(std::io::Cursor::new(buf)) {
+            match read_bounded_stream(decoder, max_bytes) {
+                Ok(d) => return Ok(d),
+                Err(Some(limit)) => {
+                    return Err(format!(
+                        "payload sync zstd vượt quá giới hạn giải nén ({limit} bytes)"
+                    ));
+                }
+                Err(None) => return Ok(buf.to_vec()),
+            }
+        }
+        return Ok(buf.to_vec());
     }
     if buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b {
-        let mut out = Vec::new();
-        if flate2::read::GzDecoder::new(buf).read_to_end(&mut out).is_ok() {
-            return out;
+        match read_bounded_stream(flate2::read::GzDecoder::new(buf), max_bytes) {
+            Ok(out) => return Ok(out),
+            Err(Some(limit)) => {
+                return Err(format!(
+                    "payload sync gzip vượt quá giới hạn giải nén ({limit} bytes)"
+                ));
+            }
+            Err(None) => return Ok(buf.to_vec()),
         }
-        return buf.to_vec();
     }
     if buf.len() >= 2 && buf[0] == 0x78 {
-        let mut out = Vec::new();
-        if flate2::read::ZlibDecoder::new(buf).read_to_end(&mut out).is_ok() {
-            return out;
+        match read_bounded_stream(flate2::read::ZlibDecoder::new(buf), max_bytes) {
+            Ok(out) => return Ok(out),
+            Err(Some(limit)) => {
+                return Err(format!(
+                    "payload sync zlib vượt quá giới hạn giải nén ({limit} bytes)"
+                ));
+            }
+            Err(None) => {}
         }
     }
-    buf.to_vec()
+    Ok(buf.to_vec())
+}
+
+/// Giải nén payload Sync V2 tự nhận dạng: zstd (28 b5 2f fd) / gzip (1f 8b) /
+/// zlib (78 xx) / raw, giới hạn đầu ra ở [`MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES`].
+/// Trả về rỗng nếu payload nén vượt giới hạn, hoặc trả nguyên bytes khi không nhận ra định dạng nén.
+pub fn decompress_sync_payload(buf: &[u8]) -> Vec<u8> {
+    match try_decompress_sync_payload_with_limit(buf, MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES) {
+        Ok(bytes) => bytes,
+        Err(msg) => {
+            crate::logger::log_error("history_sync::decompress_sync_payload", &msg);
+            Vec::new()
+        }
+    }
 }
 
 pub fn parse_sync_chunk(buf: &[u8]) -> Option<Vec<ParsedProtoPartition>> {
@@ -2986,12 +3042,21 @@ pub(crate) async fn import_sync_v2_messages_inner(
         if res.plaintext.is_empty() {
             anyhow::bail!("giải mã sync trả về rỗng (payload lỗi)");
         }
-        parts.extend_from_slice(&decompress_sync_payload(&res.plaintext));
+        let remaining = MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES.saturating_sub(parts.len());
+        let unpacked = try_decompress_sync_payload_with_limit(&res.plaintext, remaining)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if parts.len().saturating_add(unpacked.len()) > MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES {
+            anyhow::bail!(
+                "tổng dung lượng payload sync vượt quá giới hạn ({} bytes)",
+                MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES
+            );
+        }
+        parts.extend_from_slice(&unpacked);
     }
     let decrypted_bytes = parts;
-    // Nếu batch trả raw còn nén thì Rust tự nhận dạng thêm
-    // (zstd/zlib/gzip — Zalo dùng cả 3 theo HistoryCodec mẫu).
-    let decompressed = decompress_sync_payload(&decrypted_bytes);
+    let decompressed =
+        try_decompress_sync_payload_with_limit(&decrypted_bytes, MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let partitions = parse_sync_chunk(&decompressed).ok_or_else(|| {
         anyhow::anyhow!(
