@@ -7245,3 +7245,75 @@ pub(super) fn render_reactions(
 
     action
 }
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn doc_preview_card_shows_limit_error_and_opens_next_document() {
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::dark();
+        let msg = ChatMessage {
+            id: "preview-message".to_string(),
+            ..Default::default()
+        };
+
+        let render = |events, preview, error| {
+            let mut action = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        action = render_doc_card(
+                            ui,
+                            &msg,
+                            AttachmentKind::Word,
+                            "example.docx",
+                            Color32::WHITE,
+                            &palette,
+                            preview,
+                            false,
+                            error,
+                        );
+                    });
+                },
+            );
+            (output, action)
+        };
+        let find_text = |output: &egui::FullOutput, text: &str| {
+            output.shapes.iter().find_map(|clip| match &clip.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => {
+                    Some(shape.pos + shape.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+        };
+
+        let (failed, _) = render(vec![], None, Some("File quá lớn để xem trước"));
+        assert!(find_text(&failed, "Lỗi: File quá lớn để xem trước").is_some());
+
+        let (ready, _) = render(vec![], Some("Hello"), None);
+        assert!(find_text(&ready, "Hello").is_some());
+        let button = find_text(&ready, "Xem đầy đủ").unwrap();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: button,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, action) = render(
+            vec![egui::Event::PointerMoved(button), click(true), click(false)],
+            Some("Hello"),
+            None,
+        );
+        assert!(matches!(
+            action,
+            Some(BubbleAction::OpenDocViewer { msg_id, file_name })
+                if msg_id == "preview-message" && file_name == "example.docx"
+        ));
+    }
+}
