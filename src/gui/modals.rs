@@ -5616,6 +5616,7 @@ impl ZaloGuiApp {
                                                 group_id: thread_id,
                                                 is_group,
                                                 have: 0,
+                                                user_initiated: false,
                                             });
                                         }
                                     }
@@ -12079,6 +12080,7 @@ impl ZaloGuiApp {
 
                 if let Some((tid, is_grp)) = open_thread_id {
                     if let Some(idx) = self.threads.iter().position(|t| t.id == tid) {
+                        let have = self.threads[idx].messages.len();
                         self.selected_thread_index = idx;
                         self.contacts_view_open = false;
                         self.thread_filter = ThreadFilter::All;
@@ -12087,7 +12089,8 @@ impl ZaloGuiApp {
                                 let _ = tx.send(WorkerCmd::LoadGroupHistory {
                                     group_id: tid,
                                     is_group: true,
-                                    have: 0,
+                                    have,
+                                    user_initiated: false,
                                 });
                             }
                         }
