@@ -6543,7 +6543,18 @@ async fn apply_github_release_update(
             || (cfg!(target_os = "linux") && name_low.ends_with(".appimage"));
 
     if is_portable_bin {
-        if let Ok(exe_path) = std::env::current_exe() {
+        let exe_path = std::env::current_exe().map(|exe| {
+            if cfg!(target_os = "linux") {
+                crate::updater::portable_install_path(
+                    exe,
+                    std::env::var_os("APPIMAGE"),
+                    std::env::var_os("APPDIR"),
+                )
+            } else {
+                exe
+            }
+        });
+        if let Ok(exe_path) = exe_path {
             #[cfg(target_os = "windows")]
             {
                 // On Windows a running .exe cannot be overwritten directly, so rename current exe
