@@ -3456,13 +3456,8 @@ pub(super) fn classify_attachment(msg: &crate::chat::ChatMessage) -> Option<Atta
         trimmed,
         msg.link_url.as_deref().unwrap_or_default(),
     );
-    let ext = name
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if ext.is_empty() || ext == name.to_ascii_lowercase() {
+    let ext = crate::chat::attachment_file_extension(&name);
+    if ext.is_empty() {
         return Some(AttachmentKind::GenericFile);
     }
     if crate::chat::is_video_file_extension(&ext) {
@@ -4127,12 +4122,7 @@ fn render_voice_card(
 /// Extensions whose text can be extracted in-app (matches `doc_preview::extract_text`).
 pub(super) fn previewable_ext(file_name: &str) -> bool {
     matches!(
-        file_name
-            .rsplit('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str(),
+        crate::chat::attachment_file_extension(file_name).as_str(),
         "pdf"
             | "doc"
             | "docx"
@@ -4208,15 +4198,7 @@ fn render_doc_card(
             )
             .on_hover_text(file_name);
 
-            let ext = if file_name.contains('.') {
-                file_name
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or_default()
-                    .to_ascii_uppercase()
-            } else {
-                String::new()
-            };
+            let ext = crate::chat::attachment_file_extension(file_name).to_ascii_uppercase();
             let meta = if ext.is_empty() {
                 kind_label.to_string()
             } else {
@@ -7459,5 +7441,81 @@ mod preview_tests {
             },
         );
         assert!(!repeated, "OS key-repeat Ctrl+V must not re-trigger paste");
+    }
+
+    #[test]
+    fn classify_and_preview_doc_handles_size_suffixed_outgoing_titles() {
+        let pdf_msg = ChatMessage {
+            id: "pdf-1".to_string(),
+            text: "[Tập tin] Flight Booking CTA Preference Test Report.pdf".to_string(),
+            kind: crate::message_model::MessageKind::File,
+            link_url: Some("https://cdn.example.com/flight.pdf".to_string()),
+            link_title: Some("Flight Booking CTA Preference Test Report.pdf (183.1 KB)".to_string()),
+            link_src: Some("Tập tin Zalo".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(classify_attachment(&pdf_msg), Some(AttachmentKind::Pdf)));
+
+        let ppt_msg = ChatMessage {
+            id: "ppt-1".to_string(),
+            text: "[Tập tin] 4B-Trees2.ppt".to_string(),
+            kind: crate::message_model::MessageKind::File,
+            link_url: Some("https://cdn.example.com/trees.ppt".to_string()),
+            link_title: Some("4B-Trees2.ppt (1.4 MB)".to_string()),
+            link_src: Some("Tập tin Zalo".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(classify_attachment(&ppt_msg), Some(AttachmentKind::PowerPoint)));
+
+        assert!(previewable_ext("Flight Booking CTA Preference Test Report.pdf"));
+        assert!(previewable_ext("Flight Booking CTA Preference Test Report.pdf (183.1 KB)"));
+        assert!(previewable_ext("4B-Trees2.ppt"));
+        assert!(previewable_ext("4B-Trees2.ppt (1.4 MB)"));
+        assert!(!previewable_ext("pdf"));
+
+        let resolved_ppt = crate::chat::resolve_attachment_file_name(
+            ppt_msg.link_title.as_deref(),
+            &ppt_msg.text,
+            ppt_msg.link_url.as_deref().unwrap_or_default(),
+        );
+        assert_eq!(resolved_ppt, "4B-Trees2.ppt");
+
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::dark();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_doc_card(
+                    ui,
+                    &ppt_msg,
+                    classify_attachment(&ppt_msg).expect("classified ppt"),
+                    &resolved_ppt,
+                    Color32::WHITE,
+                    &palette,
+                    None,
+                    false,
+                    None,
+                );
+            });
+        });
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clip| match &clip.shape {
+                egui::Shape::Text(shape) => Some(shape.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "Bài thuyết trình · PPT"),
+            "expected PowerPoint subtitle, got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Xem trước"),
+            "expected Xem trước button, got {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("4 MB)")),
+            "must not leak truncated size as extension, got {texts:?}"
+        );
     }
 }

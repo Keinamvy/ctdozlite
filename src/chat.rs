@@ -3537,10 +3537,7 @@ pub async fn send_attachment_in_layout(
                             kind: crate::message_model::MessageKind::Video,
                             link_url: Some(file_url),
                             link_thumb: (!thumb_url.is_empty()).then_some(thumb_url),
-                            link_title: Some(format!(
-                                "{file_name} ({})",
-                                format_file_size(total_size)
-                            )),
+                            link_title: Some(file_name.clone()),
                             link_desc: (!caption.trim().is_empty())
                                 .then(|| caption.trim().to_string()),
                             link_src: Some("Video Zalo".into()),
@@ -3645,12 +3642,17 @@ pub async fn send_attachment_in_layout(
         is_outgoing: true,
         ts: client_id as i64,
         delivery: crate::message_model::DeliveryState::ServerAccepted,
+        kind: if is_video {
+            crate::message_model::MessageKind::Video
+        } else {
+            crate::message_model::MessageKind::File
+        },
         link_url: if final_url.is_empty() {
             None
         } else {
             Some(final_url)
         },
-        link_title: Some(format!("{file_name} ({})", format_file_size(total_size))),
+        link_title: Some(file_name),
         link_desc: if caption.trim().is_empty() {
             None
         } else {
@@ -8164,6 +8166,51 @@ pub fn is_safe_external_image_url(url: &str) -> bool {
     true
 }
 
+/// Strip a trailing formatted file-size suffix such as `" (183.1 KB)"` or `" (1.4 MB)"`,
+/// while keeping genuine parenthesized filename suffixes like `"report (final).pdf"` or `"photo (2).jpg"`.
+fn strip_trailing_size_suffix(s: &str) -> &str {
+    let trimmed = s.trim();
+    let Some(without_close) = trimmed.strip_suffix(')') else {
+        return trimmed;
+    };
+    let Some((base, inner)) = without_close.rsplit_once(" (") else {
+        return trimmed;
+    };
+    let base = base.trim_end();
+    if base.is_empty() {
+        return trimmed;
+    }
+    let Some((num, unit)) = inner.trim().split_once(' ') else {
+        return trimmed;
+    };
+    let num = num.trim();
+    let unit = unit.trim();
+    let valid_unit = matches!(unit, "B" | "KB" | "MB" | "GB" | "TB" | "KiB" | "MiB" | "GiB");
+    let valid_num = !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && num.bytes().filter(|&b| b == b'.').count() <= 1
+        && num.bytes().any(|b| b.is_ascii_digit());
+    if valid_unit && valid_num {
+        base
+    } else {
+        trimmed
+    }
+}
+
+/// Extract the lowercase extension (without leading dot) from an attachment filename,
+/// ignoring any trailing `" (<size>)"` suffix. Returns empty string if extensionless.
+pub fn attachment_file_extension(file_name: &str) -> String {
+    let clean = strip_trailing_size_suffix(file_name).trim();
+    let Some((stem, ext)) = clean.rsplit_once('.') else {
+        return String::new();
+    };
+    let ext = ext.trim();
+    if stem.is_empty() || ext.is_empty() || ext.chars().any(char::is_whitespace) {
+        return String::new();
+    }
+    ext.to_ascii_lowercase()
+}
+
 /// Sanitize and resolve the original sender filename for a Zalo file attachment (#74),
 /// ensuring `/renewMedia` URLs never overwrite the sender's real filename.
 pub fn resolve_attachment_file_name(title: Option<&str>, text: &str, url: &str) -> String {
@@ -8183,10 +8230,12 @@ pub fn resolve_attachment_file_name(title: Option<&str>, text: &str, url: &str) 
 
     fn strip_prefix_tag(s: &str) -> &str {
         let t = s.trim();
-        t.strip_prefix("[Tập tin]")
+        let stripped = t
+            .strip_prefix("[Tập tin]")
             .or_else(|| t.strip_prefix("[Chia sẻ]"))
             .map(str::trim)
-            .unwrap_or(t)
+            .unwrap_or(t);
+        strip_trailing_size_suffix(stripped)
     }
 
     let raw_candidate = title
@@ -12622,4 +12671,84 @@ pub async fn leave_group(s: &Session, grid: &str, silent: bool) -> Result<Value>
         }
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_attachment_file_name_strips_trailing_size_suffix() {
+        assert_eq!(
+            resolve_attachment_file_name(
+                Some("Flight Booking CTA Preference Test Report.pdf (183.1 KB)"),
+                "[Tập tin] Flight Booking CTA Preference Test Report.pdf",
+                "https://cdn.example.com/renewMedia?foo=1",
+            ),
+            "Flight Booking CTA Preference Test Report.pdf"
+        );
+        assert_eq!(
+            resolve_attachment_file_name(
+                Some("4B-Trees2.ppt (1.4 MB)"),
+                "[Tập tin] 4B-Trees2.ppt",
+                "https://cdn.example.com/file.ppt",
+            ),
+            "4B-Trees2.ppt"
+        );
+        assert_eq!(
+            resolve_attachment_file_name(
+                None,
+                "[Tập tin] tiny.txt (512 B)",
+                "https://cdn.example.com/renewMedia",
+            ),
+            "tiny.txt"
+        );
+        assert_eq!(
+            resolve_attachment_file_name(
+                Some("archive.tar.gz (2.0 GB)"),
+                "",
+                "",
+            ),
+            "archive.tar.gz"
+        );
+    }
+
+    #[test]
+    fn resolve_attachment_file_name_keeps_legitimate_parentheses() {
+        assert_eq!(
+            resolve_attachment_file_name(Some("report (final).pdf"), "", ""),
+            "report (final).pdf"
+        );
+        assert_eq!(
+            resolve_attachment_file_name(Some("photo (2).jpg"), "", ""),
+            "photo (2).jpg"
+        );
+        assert_eq!(
+            resolve_attachment_file_name(Some("report.pdf (copy)"), "", ""),
+            "report.pdf (copy)"
+        );
+        assert_eq!(
+            resolve_attachment_file_name(Some("Tin nhắn thoại (00:15)"), "", ""),
+            "Tin nhắn thoại (00_15)"
+        );
+        assert_eq!(
+            resolve_attachment_file_name(Some("Hình ảnh (1200×800 · 1.2 MB)"), "", ""),
+            "Hình ảnh (1200×800 · 1.2 MB)"
+        );
+    }
+
+    #[test]
+    fn attachment_file_extension_handles_size_suffix_and_edge_cases() {
+        assert_eq!(
+            attachment_file_extension("Flight Booking CTA Preference Test Report.pdf (183.1 KB)"),
+            "pdf"
+        );
+        assert_eq!(attachment_file_extension("4B-Trees2.ppt (1.4 MB)"), "ppt");
+        assert_eq!(attachment_file_extension("tiny.TXT (512 B)"), "txt");
+        assert_eq!(attachment_file_extension("report (final).pdf"), "pdf");
+        assert_eq!(attachment_file_extension("pdf"), "");
+        assert_eq!(attachment_file_extension("README"), "");
+        assert_eq!(attachment_file_extension(".gitignore"), "");
+        assert_eq!(attachment_file_extension("file."), "");
+    }
 }

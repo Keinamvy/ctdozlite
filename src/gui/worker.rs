@@ -6276,11 +6276,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let res = download_preview_bytes(&client, &url).await;
                                 match res {
                                     Ok(bytes) => {
-                                        let ext = file_name
-                                            .rsplit('.')
-                                            .next()
-                                            .unwrap_or_default()
-                                            .to_ascii_lowercase();
+                                        let ext = crate::chat::attachment_file_extension(&file_name);
                                         // Extract trên blocking thread (zip/pdf CPU-bound).
                                         let extracted = tokio::task::spawn_blocking(move || {
                                             crate::doc_preview::extract_text(&bytes, &ext)
