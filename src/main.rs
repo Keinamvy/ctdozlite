@@ -79,6 +79,10 @@ fn main() -> Result<()> {
             }
         });
     }
+    #[cfg(windows)]
+    if data_dir::set_persistent_directory(&args)? {
+        return Ok(());
+    }
     let data_path = data_dir::initialize(&args)?;
     if args.iter().any(|a| a == "--print-data-dir") {
         println!("{}", data_path.display());
@@ -179,16 +183,7 @@ fn main() -> Result<()> {
         .unwrap_or(10);
     let tg_dry = args.iter().any(|a| a == "--dry-run");
     let tg_media = args.iter().any(|a| a == "--media");
-    let api_port: Option<u16> = args
-        .iter()
-        .position(|a| a == "--api-port")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse::<u16>().ok())
-        .or_else(|| {
-            std::env::var("CTDOZLITE_API_PORT")
-                .ok()
-                .and_then(|v| v.parse::<u16>().ok())
-        });
+    let api_port = data_dir::api_port(&args);
     let cli_proxy: Option<String> = args
         .iter()
         .position(|a| a == "--proxy")
@@ -322,11 +317,10 @@ fn main() -> Result<()> {
             anyhow::bail!("--tg-bridge yêu cầu --tg-map \"<tg_chat>[/topic]:<zalo_tid>[,...]\"");
         }
         let db = store::db_path_for_account(s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or(""));
-        let data_dir = data_dir::initialize(&args)?;
         return run_async(tg_bridge::run_bridge_loop_full(
             s,
             db,
-            data_dir,
+            data_path,
             tg_quota_gb * 1024 * 1024 * 1024,
             map,
             tg_owner,
