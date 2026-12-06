@@ -280,3 +280,71 @@ fn distinct_wire_server_ids_survive_when_legacy_client_alias_collides() {
         assert_eq!(threads[0].messages.len(), 2);
     }
 }
+
+fn group(messages: Vec<ChatMessage>) -> Thread {
+    Thread {
+        id: "group-1".into(),
+        is_group: true,
+        ..thread(messages)
+    }
+}
+
+fn at(id: &str, ts: i64) -> ChatMessage {
+    ChatMessage {
+        id: id.into(),
+        text: id.into(),
+        ts,
+        ..Default::default()
+    }
+}
+
+fn preview(to: &str, id: &str, ts: i64) -> serde_json::Value {
+    json!({"msgId": id, "idTo": to, "uidFrom": "user-1", "ts": ts, "content": id})
+}
+
+fn poll_previews(threads: &mut Vec<Thread>, msgs: Vec<serde_json::Value>) {
+    let anchors = zalo_rust::chat::group_poll_anchors(threads);
+    let resp = json!({"error_code": 0, "data": [{"messages": msgs}]});
+    zalo_rust::chat::merge_last_msgs_previews(threads, &resp, &anchors);
+}
+
+fn ids(t: &Thread) -> Vec<&str> {
+    t.messages.iter().map(|m| m.id.as_str()).collect()
+}
+
+#[test]
+fn last_msgs_poll_drops_group_block_older_than_stored_edge() {
+    let mut threads = vec![group(vec![at("2000", 2_000_000), at("2001", 2_001_000)])];
+    poll_previews(
+        &mut threads,
+        vec![
+            preview("group-1", "1000", 1_000_000),
+            preview("group-1", "2002", 2_002_000),
+        ],
+    );
+    assert_eq!(ids(&threads[0]), ["2000", "2001", "2002"]);
+}
+
+#[test]
+fn last_msgs_poll_keeps_direct_chat_history() {
+    let mut threads = vec![thread(vec![at("2000", 2_000_000)])];
+    poll_previews(&mut threads, vec![preview("contact-1", "1000", 1_000_000)]);
+    assert_eq!(ids(&threads[0]), ["1000", "2000"]);
+}
+
+#[test]
+fn last_msgs_poll_keeps_group_echo_reconciled_to_an_earlier_server_time() {
+    // The echo used a fast local clock; the server stamps it earlier than the stored edge.
+    let echo = ChatMessage {
+        client_message_id: "client-9".into(),
+        is_outgoing: true,
+        ..at("out_9", 2_000_000)
+    };
+    let mut threads = vec![group(vec![echo, at("2001", 2_001_000)])];
+    let mut sent = preview("group-1", "1999", 1_999_000);
+    sent["cliMsgId"] = json!("client-9");
+    sent["uidFrom"] = json!("0");
+    poll_previews(&mut threads, vec![sent]);
+    assert_eq!(threads[0].messages.len(), 2);
+    assert_eq!(threads[0].messages[0].id, "1999");
+}
