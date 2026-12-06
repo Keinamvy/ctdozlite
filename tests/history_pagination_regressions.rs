@@ -211,24 +211,22 @@ fn decide_history_load_outcome_uses_raw_rows_for_local_exhaustion_and_silences_d
 
 #[test]
 fn should_auto_hydrate_thread_hydrates_dm_once_then_stops_on_subsequent_clicks() {
-    let preload = MessageStore::PRELOAD_MSGS;
-    // First time opening a 1-1 DM with <= 20 messages triggers one-shot hydration.
-    assert!(should_auto_hydrate_thread(true, 12, preload, false, false));
+    // First time opening a 1-1 DM triggers one-shot hydration.
+    assert!(should_auto_hydrate_thread(true, 12, false, false));
     // Once recorded in `hydrated_threads`, clicking back and forth does not re-trigger,
     // even though 1-1 DMs do not set `history_reached_start`.
-    assert!(!should_auto_hydrate_thread(true, 12, preload, true, false));
+    assert!(!should_auto_hydrate_thread(true, 12, true, false));
     // Even for an empty thread, `already_hydrated = true` prevents infinite loops.
-    assert!(!should_auto_hydrate_thread(true, 0, preload, true, false));
-    // Threads already past PRELOAD_MSGS do not auto-hydrate on switch.
-    assert!(!should_auto_hydrate_thread(
-        true,
-        preload + 1,
-        preload,
-        false,
-        false
-    ));
+    assert!(!should_auto_hydrate_thread(true, 0, true, false));
     // Threads marked reached_start do not auto-hydrate.
-    assert!(!should_auto_hydrate_thread(true, 12, preload, false, true));
+    assert!(!should_auto_hydrate_thread(true, 12, false, true));
+}
+
+#[test]
+fn should_auto_hydrate_thread_hydrates_first_open_past_preload_count() {
+    // A poll can leave 70 rows around a hole; the count must not stand in for hydration.
+    let past_preload = MessageStore::PRELOAD_MSGS + 50;
+    assert!(should_auto_hydrate_thread(true, past_preload, false, false));
 }
 
 #[test]
