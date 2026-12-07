@@ -959,10 +959,11 @@ async fn sync_mute_snapshot_only_for_session(
                 crate::logger::log_error("gui::mute_sync", &format!("getmute error_code={code}"));
                 return false;
             }
-            if !session_matches_activation(s, uin, activation_gen)
-                || MUTE_SYNC_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != mute_epoch
-            {
+            if !session_matches_activation(s, uin, activation_gen) {
                 return true;
+            }
+            if MUTE_SYNC_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != mute_epoch {
+                return false;
             }
             match crate::unread::extract_mute_map(&mute_resp, crate::login::unix_now()) {
                 Some(mute_map) => {
@@ -993,14 +994,11 @@ async fn resync_mute_snapshot_with_retry(
     gui_tx: &GuiTx,
     ctx: &egui::Context,
 ) {
-    let start_epoch = MUTE_SYNC_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
     for backoff_secs in [0u64, 2, 4] {
         if backoff_secs > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
         }
-        if !session_matches_activation(s, uin, activation_gen)
-            || MUTE_SYNC_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != start_epoch
-        {
+        if !session_matches_activation(s, uin, activation_gen) {
             return;
         }
         if sync_mute_snapshot_only_for_session(s, uin, activation_gen, gui_tx, ctx).await {
