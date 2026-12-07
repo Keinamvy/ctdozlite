@@ -9403,6 +9403,7 @@ impl ZaloGuiApp {
                 let _ = crate::account_manager::save_current_account_snapshot(&self.user_uin);
             }
             self.is_logged_in = false;
+            self.clear_map_cache_and_viewer();
             self.user_name.clear();
             self.user_uin.clear();
             self.threads.clear();
@@ -11042,6 +11043,356 @@ impl ZaloGuiApp {
                     self.request_sticker_image(g.tex_key.clone(), g.thumb_url.clone());
                 }
             }
+        }
+    }
+
+    pub(super) fn render_map_viewer_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let Some(mut viewer) = self.map_viewer.clone() else {
+            return;
+        };
+
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.map_viewer = None;
+            return;
+        }
+
+        let screen_rect = ctx.screen_rect();
+        let viewer_top = (screen_rect.top() + 32.0).min(screen_rect.bottom());
+        let toolbar_h = 46.0_f32;
+        let toolbar_rect = Rect::from_min_max(
+            Pos2::new(screen_rect.left(), viewer_top),
+            Pos2::new(
+                screen_rect.right(),
+                (viewer_top + toolbar_h).min(screen_rect.bottom()),
+            ),
+        );
+        let stage_area_rect = Rect::from_min_max(
+            Pos2::new(screen_rect.left(), toolbar_rect.bottom()),
+            screen_rect.max,
+        );
+        let mut should_close = false;
+
+        let scroll_y = ctx.input(|i| {
+            if i.raw_scroll_delta.y.abs() > 0.1 {
+                i.raw_scroll_delta.y
+            } else {
+                i.smooth_scroll_delta.y
+            }
+        });
+        if scroll_y.abs() > 0.1 {
+            if let Some(ptr) = ctx.input(|i| i.pointer.hover_pos()) {
+                if stage_area_rect.contains(ptr) {
+                    if scroll_y > 0.0 {
+                        viewer.zoom = (viewer.zoom + 1).clamp(3, 18);
+                    } else {
+                        viewer.zoom = viewer.zoom.saturating_sub(1).clamp(3, 18);
+                    }
+                    viewer.drag_offset = Vec2::ZERO;
+                }
+            }
+        }
+
+        let raw_w = (stage_area_rect.width() - 48.0).clamp(320.0, 768.0).round() as u32;
+        let raw_h = (stage_area_rect.height() - 48.0)
+            .clamp(240.0, 512.0)
+            .round() as u32;
+        let map_w = ((raw_w / 32) * 32).clamp(320, 768);
+        let map_h = ((raw_h / 32) * 32).clamp(224, 512);
+        let tex_key = crate::location::map_preview_cache_key(
+            viewer.center_lat,
+            viewer.center_lon,
+            viewer.zoom,
+            map_w,
+            map_h,
+        );
+
+        if !self.map_textures.contains_key(&tex_key)
+            && !self.failed_maps.contains_key(&tex_key)
+            && self.loading_maps.insert(tex_key.clone())
+        {
+            let sent = WORKER_TX.get().is_some_and(|tx| {
+                tx.send(WorkerCmd::FetchMapPreview {
+                    key: tex_key.clone(),
+                    lat: viewer.center_lat,
+                    lon: viewer.center_lon,
+                    zoom: viewer.zoom,
+                    width: map_w,
+                    height: map_h,
+                })
+                .is_ok()
+            });
+            if !sent {
+                self.loading_maps.remove(&tex_key);
+                self.failed_maps
+                    .insert(tex_key.clone(), "Kết nối nền không khả dụng".to_string());
+            }
+        }
+
+        let active_tex = self.map_textures.get(&tex_key).cloned();
+        let failed_err = self.failed_maps.get(&tex_key).cloned();
+        let coords_text = crate::location::format_coords(viewer.lat, viewer.lon);
+
+        egui::Area::new(Id::new("map_viewer_backdrop"))
+            .order(egui::Order::Foreground)
+            .constrain(false)
+            .fixed_pos(stage_area_rect.min)
+            .show(ctx, |ui| {
+                let (bg_rect, bg_resp) =
+                    ui.allocate_exact_size(stage_area_rect.size(), Sense::click_and_drag());
+                let painter = ui.painter().with_clip_rect(bg_rect);
+                let bg_col = if pal.is_dark {
+                    Color32::from_rgba_unmultiplied(24, 26, 31, 244)
+                } else {
+                    Color32::from_rgba_unmultiplied(24, 28, 36, 228)
+                };
+                painter.rect_filled(bg_rect, Rounding::ZERO, bg_col);
+
+                let map_rect =
+                    Rect::from_center_size(bg_rect.center(), Vec2::new(map_w as f32, map_h as f32));
+                let map_painter = ui.painter().with_clip_rect(map_rect);
+
+                if bg_resp.dragged() {
+                    viewer.drag_offset += bg_resp.drag_delta();
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if bg_resp.drag_stopped() && viewer.drag_offset.length_sq() > 1.0 {
+                    let (cx, cy) = crate::location::lat_lon_to_world_px(
+                        viewer.center_lat,
+                        viewer.center_lon,
+                        viewer.zoom,
+                    );
+                    let (new_lat, new_lon) = crate::location::world_px_to_lat_lon(
+                        cx - viewer.drag_offset.x as f64,
+                        cy - viewer.drag_offset.y as f64,
+                        viewer.zoom,
+                    );
+                    viewer.center_lat = new_lat;
+                    viewer.center_lon = new_lon;
+                    viewer.drag_offset = Vec2::ZERO;
+                } else if bg_resp.clicked() {
+                    if let Some(ptr) = bg_resp.interact_pointer_pos() {
+                        if !map_rect.contains(ptr) {
+                            should_close = true;
+                        }
+                    }
+                }
+
+                if let Some(ref tex) = active_tex {
+                    let shifted_rect = map_rect.translate(viewer.drag_offset);
+                    map_painter.rect_filled(
+                        map_rect,
+                        Rounding::same(10.0),
+                        Color32::from_rgb(226, 232, 240),
+                    );
+                    map_painter.image(
+                        tex.id(),
+                        shifted_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    messages::paint_map_fallback_grid(&map_painter, map_rect, pal.is_dark);
+                    let status_text = failed_err.as_deref().unwrap_or("Đang tải bản đồ chi tiết…");
+                    let galley = ui.fonts(|f| {
+                        f.layout_no_wrap(
+                            status_text.to_string(),
+                            FontId::proportional(13.0),
+                            Color32::WHITE,
+                        )
+                    });
+                    let badge_rect = Rect::from_center_size(
+                        Pos2::new(map_rect.center().x, map_rect.bottom() - 28.0),
+                        galley.size() + Vec2::new(20.0, 10.0),
+                    );
+                    map_painter.rect_filled(
+                        badge_rect,
+                        Rounding::same(12.0),
+                        Color32::from_rgba_unmultiplied(15, 23, 42, 200),
+                    );
+                    map_painter.galley(
+                        badge_rect.min + Vec2::new(10.0, 5.0),
+                        galley,
+                        Color32::WHITE,
+                    );
+                }
+
+                let (pin_wx, pin_wy) =
+                    crate::location::lat_lon_to_world_px(viewer.lat, viewer.lon, viewer.zoom);
+                let (ctr_wx, ctr_wy) = crate::location::lat_lon_to_world_px(
+                    viewer.center_lat,
+                    viewer.center_lon,
+                    viewer.zoom,
+                );
+                let world_size = (1u64 << viewer.zoom.min(crate::location::MAX_ZOOM)) as f64
+                    * crate::location::TILE_SIZE as f64;
+                let half_world = world_size * 0.5;
+                let mut dx = pin_wx - ctr_wx;
+                if dx > half_world {
+                    dx -= world_size;
+                } else if dx < -half_world {
+                    dx += world_size;
+                }
+                let pin_pos = map_rect.center()
+                    + Vec2::new(dx as f32, (pin_wy - ctr_wy) as f32)
+                    + viewer.drag_offset;
+                messages::paint_map_pin(&map_painter, pin_pos);
+
+                let attr_galley = ui.fonts(|f| {
+                    f.layout_no_wrap(
+                        "© OpenStreetMap contributors".to_string(),
+                        FontId::proportional(10.5),
+                        Color32::from_rgb(30, 41, 59),
+                    )
+                });
+                let pill_size = attr_galley.size() + Vec2::new(10.0, 6.0);
+                let pill_rect = Rect::from_min_size(
+                    Pos2::new(
+                        map_rect.right() - pill_size.x - 8.0,
+                        map_rect.bottom() - pill_size.y - 8.0,
+                    ),
+                    pill_size,
+                );
+                map_painter.rect_filled(
+                    pill_rect,
+                    Rounding::same(4.0),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 215),
+                );
+                map_painter.galley(
+                    pill_rect.min + Vec2::new(5.0, 3.0),
+                    attr_galley,
+                    Color32::from_rgb(30, 41, 59),
+                );
+
+                painter.rect_stroke(
+                    map_rect,
+                    Rounding::same(10.0),
+                    Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
+                );
+            });
+
+        egui::Area::new(Id::new("map_viewer_toolbar"))
+            .order(egui::Order::Foreground)
+            .constrain(false)
+            .fixed_pos(toolbar_rect.min)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 240))
+                    .inner_margin(Margin::symmetric(14.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(toolbar_rect.width(), toolbar_h - 12.0));
+                        ui.horizontal(|ui| {
+                            let heading = viewer
+                                .title
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Bản đồ vị trí");
+                            ui.label(
+                                RichText::new(format!("{} {heading}", lucide::PIN))
+                                    .size(14.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            let mut meta_parts =
+                                vec![format!("({coords_text}) · z{}", viewer.zoom)];
+                            if let Some(addr) = viewer
+                                .address
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                meta_parts.push(addr.to_string());
+                            }
+                            if !viewer.sender.is_empty() {
+                                let by = if viewer.time.is_empty() {
+                                    viewer.sender.clone()
+                                } else {
+                                    format!("{} · {}", viewer.sender, viewer.time)
+                                };
+                                meta_parts.push(by);
+                            }
+                            ui.label(
+                                RichText::new(meta_parts.join(" · "))
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(186, 200, 220)),
+                            );
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button(format!("{} Đóng", lucide::X)).clicked() {
+                                    should_close = true;
+                                }
+                                if ui
+                                    .button(format!("{} Sao chép tọa độ", lucide::COPY))
+                                    .clicked()
+                                {
+                                    ctx.copy_text(coords_text.clone());
+                                    self.show_toast("Đã sao chép tọa độ".to_string());
+                                }
+                                if ui
+                                    .button(format!("{} OpenStreetMap", lucide::GLOBE))
+                                    .clicked()
+                                {
+                                    let _ =
+                                        messages::open_external_url(&crate::location::osm_web_url(
+                                            viewer.lat,
+                                            viewer.lon,
+                                            viewer.zoom,
+                                        ));
+                                }
+                                if ui
+                                    .button(format!("{} Google Maps", lucide::EXTERNAL_LINK))
+                                    .clicked()
+                                {
+                                    let _ = messages::open_external_url(
+                                        &crate::location::google_maps_url(viewer.lat, viewer.lon),
+                                    );
+                                }
+                                if ui.button(format!("{} Về ghim", lucide::PIN)).clicked() {
+                                    viewer.center_lat = viewer.lat;
+                                    viewer.center_lon = viewer.lon;
+                                    viewer.drag_offset = Vec2::ZERO;
+                                }
+                                if failed_err.is_some()
+                                    && ui.button(format!("{} Thử lại", lucide::REFRESH)).clicked()
+                                {
+                                    self.failed_maps.remove(&tex_key);
+                                    if self.loading_maps.insert(tex_key.clone()) {
+                                        let sent = WORKER_TX.get().is_some_and(|tx| {
+                                            tx.send(WorkerCmd::FetchMapPreview {
+                                                key: tex_key.clone(),
+                                                lat: viewer.center_lat,
+                                                lon: viewer.center_lon,
+                                                zoom: viewer.zoom,
+                                                width: map_w,
+                                                height: map_h,
+                                            })
+                                            .is_ok()
+                                        });
+                                        if !sent {
+                                            self.loading_maps.remove(&tex_key);
+                                            self.failed_maps.insert(
+                                                tex_key.clone(),
+                                                "Kết nối nền không khả dụng".to_string(),
+                                            );
+                                        }
+                                    }
+                                }
+                                if ui.button(lucide::PLUS).on_hover_text("Phóng to").clicked() {
+                                    viewer.zoom = (viewer.zoom + 1).clamp(3, 18);
+                                    viewer.drag_offset = Vec2::ZERO;
+                                }
+                                if ui.button(lucide::MINUS).on_hover_text("Thu nhỏ").clicked() {
+                                    viewer.zoom = viewer.zoom.saturating_sub(1).clamp(3, 18);
+                                    viewer.drag_offset = Vec2::ZERO;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if should_close {
+            self.map_viewer = None;
+        } else {
+            self.map_viewer = Some(viewer);
         }
     }
 

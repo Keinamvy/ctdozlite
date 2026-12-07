@@ -2174,6 +2174,7 @@ impl MessageStore {
                 let mut link_thumb = None;
                 let mut photo_original_url = None;
                 let mut link_src = None;
+                let mut location: Option<crate::location::LocationData> = None;
                 let mut oa_card: Option<crate::chat::OaRichCard> = None;
                 let mut media_group: Option<crate::chat::MediaGroupLayout> = None;
                 let mut media_size: Option<[u32; 2]> = None;
@@ -2222,6 +2223,7 @@ impl MessageStore {
                             existing.photo_original_url = None;
                             existing.link_src = None;
                             existing.oa_card = None;
+                            existing.location = None;
                             existing.media_group = None;
                             existing.media_size = None;
                             existing.sticker_id = None;
@@ -2328,6 +2330,24 @@ impl MessageStore {
                         media_size = val
                             .get("media_size")
                             .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        let is_location_tombstone =
+                            crate::chat::is_location_tombstone_text(&sm.text);
+                        if !is_location_tombstone {
+                            if let Some(loc_val) = val.get("location") {
+                                if let Ok(parsed_loc) =
+                                    serde_json::from_value::<crate::location::LocationData>(
+                                        loc_val.clone(),
+                                    )
+                                {
+                                    if crate::location::is_valid_coords(
+                                        parsed_loc.lat,
+                                        parsed_loc.lon,
+                                    ) {
+                                        location = Some(parsed_loc);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 let is_video_url = link_url.as_deref().is_some_and(|u| {
@@ -2338,8 +2358,22 @@ impl MessageStore {
                         || l.ends_with(".mp4")
                 });
                 let mut final_text = sm.text;
+                let is_tombstone = crate::chat::is_location_tombstone_text(&final_text);
+                if !is_tombstone && location.is_none() {
+                    location =
+                        crate::location::extract_location_from_text(&final_text).or_else(|| {
+                            link_url
+                                .as_deref()
+                                .and_then(crate::location::extract_location_from_text)
+                        });
+                }
                 let parsed_kind = crate::message_model::MessageKind::from_wire_name(&sm.msg_type);
-                let mut final_kind = if parsed_kind == crate::message_model::MessageKind::Unknown {
+                let mut final_kind = if is_tombstone {
+                    crate::message_model::MessageKind::Text
+                } else if location.is_some() || crate::location::is_location_msg_type(&sm.msg_type)
+                {
+                    crate::message_model::MessageKind::Location
+                } else if parsed_kind == crate::message_model::MessageKind::Unknown {
                     crate::message_model::MessageKind::Text
                 } else {
                     parsed_kind
@@ -2409,6 +2443,7 @@ impl MessageStore {
                     link_thumb,
                     photo_original_url,
                     link_src,
+                    location,
                     oa_card,
                     media_group,
                     media_size,
@@ -2484,6 +2519,13 @@ impl MessageStore {
                             existing.link_desc = cm.link_desc;
                         }
                     }
+                    if !crate::chat::is_location_tombstone_text(&existing.text)
+                        && existing.location.is_none()
+                        && cm.location.is_some()
+                    {
+                        existing.location = cm.location;
+                        existing.kind = crate::message_model::MessageKind::Location;
+                    }
                     if existing.id == cm.id && cm.photo_original_url.is_some() {
                         existing.photo_original_url = cm.photo_original_url;
                     }
@@ -2544,6 +2586,11 @@ impl From<&ChatMessage> for StoredMessage {
             meta.insert("cateId".into(), serde_json::json!(cid));
             meta.insert("type".into(), serde_json::json!(st));
             "chat.sticker".to_string()
+        } else if let Some(ref loc) = m.location {
+            if let Ok(loc_val) = serde_json::to_value(loc) {
+                meta.insert("location".into(), loc_val);
+            }
+            "chat.location".to_string()
         } else {
             match m.kind {
                 crate::message_model::MessageKind::Action => "chat.list.action".to_string(),

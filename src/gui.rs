@@ -759,6 +759,16 @@ pub enum GuiEvent {
         msg_id: String,
         card: crate::chat::OaRichCard,
     },
+    /// Stitched map preview image is ready for GPU texture upload.
+    MapImageReady {
+        key: String,
+        image: egui::ColorImage,
+    },
+    /// Map preview fetch or decode failed; UI should transition out of loading state.
+    MapImageFailed {
+        key: String,
+        error: String,
+    },
     StickerStoreLoaded(Vec<crate::chat::StickerPackInfo>),
     StickerPackItemsLoaded {
         cate_id: u64,
@@ -1206,6 +1216,26 @@ struct GalleryPhoto {
     thumb_url: String,
     full_url: String,
     title: String,
+    sender: String,
+    time: String,
+}
+
+#[derive(Debug, Clone)]
+struct MapViewerModal {
+    /// Target pin latitude.
+    lat: f64,
+    /// Target pin longitude.
+    lon: f64,
+    /// Current viewport center latitude (changes when panning).
+    center_lat: f64,
+    /// Current viewport center longitude (changes when panning).
+    center_lon: f64,
+    /// Current Slippy Map zoom level (`3..=18`).
+    zoom: u8,
+    /// Visual drag offset while panning before releasing the pointer.
+    drag_offset: Vec2,
+    title: Option<String>,
+    address: Option<String>,
     sender: String,
     time: String,
 }
@@ -1981,6 +2011,7 @@ pub struct ZaloGuiApp {
     pub(crate) typing_map: HashMap<String, (String, std::time::Instant)>,
     active_call: Option<ActiveCallOverlay>,
     image_viewer: Option<ImageViewerModal>,
+    map_viewer: Option<MapViewerModal>,
     pub(crate) video_player: Option<VideoPlayerModal>,
 
     info_drawer_open: bool,
@@ -2021,6 +2052,9 @@ pub struct ZaloGuiApp {
     loading_stickers: HashSet<String>,
     /// Tracks sticker/avatar/thumb URLs that failed to download: `(attempts, last_failed_at)`.
     failed_stickers: HashMap<String, (u8, std::time::Instant)>,
+    map_textures: HashMap<String, TextureHandle>,
+    loading_maps: HashSet<String>,
+    failed_maps: HashMap<String, String>,
     /// Decoded non-call textures queued for bounded per-frame GPU upload.
     pending_texture_uploads: VecDeque<(String, egui::ColorImage)>,
     emoji_textures: HashMap<String, TextureHandle>,
@@ -2462,6 +2496,7 @@ impl ZaloGuiApp {
             typing_map: HashMap::new(),
             active_call: None,
             image_viewer: None,
+            map_viewer: None,
             video_player: None,
             status_msg: "Trực tuyến · Sẵn sàng".into(),
             info_drawer_open: loaded_settings.info_drawer_open,
@@ -2492,6 +2527,9 @@ impl ZaloGuiApp {
             last_frame_textures: HashSet::new(),
             loading_stickers: HashSet::new(),
             failed_stickers: HashMap::new(),
+            map_textures: HashMap::new(),
+            loading_maps: HashSet::new(),
+            failed_maps: HashMap::new(),
             pending_texture_uploads: VecDeque::new(),
             emoji_textures: load_default_emoji_textures(&cc.egui_ctx),
             app_logo_texture: load_app_logo_texture(&cc.egui_ctx),
@@ -3691,6 +3729,7 @@ impl ZaloGuiApp {
         self.update_modal_open = false;
         self.dev_panel_open = false;
         self.image_viewer = None;
+        self.map_viewer = None;
         self.video_player = None;
         self.doc_viewer = None;
         self.forward_msg = None;
@@ -3848,9 +3887,18 @@ impl ZaloGuiApp {
         )
     }
 
+    /// Clear the open map viewer modal and all cached map preview textures/states.
+    pub(super) fn clear_map_cache_and_viewer(&mut self) {
+        self.map_viewer = None;
+        self.map_textures.clear();
+        self.loading_maps.clear();
+        self.failed_maps.clear();
+    }
+
     /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
     fn reset_session_ui_after_logout(&mut self) {
         self.is_logged_in = false;
+        self.clear_map_cache_and_viewer();
         self.user_name.clear();
         self.user_uin.clear();
         self.user_avatar = None;
@@ -4052,6 +4100,7 @@ impl ZaloGuiApp {
                         self.group_stats_loading.clear();
                         self.group_summary_pending = None;
                         self.group_jump_pending = None;
+                        self.clear_map_cache_and_viewer();
                         self.clear_pending_texture_uploads();
                     }
                     // Refresh (đã login ĐÚNG cùng tài khoản) thì merge, KHÔNG clear —
@@ -4592,6 +4641,7 @@ impl ZaloGuiApp {
                 GuiEvent::SessionExpired(reason) => {
                     let was_logged_in = self.is_logged_in;
                     self.is_logged_in = false;
+                    self.map_viewer = None;
                     if was_logged_in || self.qr_texture.is_none() {
                         self.qr_texture = None;
                         self.qr_status =
@@ -4605,6 +4655,7 @@ impl ZaloGuiApp {
                     self.status_msg = format!("⚠️ {reason} — đang thử lại…");
                 }
                 GuiEvent::LocalDataWiped => {
+                    self.clear_map_cache_and_viewer();
                     self.threads.clear();
                     self.unread_counts.clear();
                     self.reaction_unread_counts.clear();
@@ -4648,6 +4699,7 @@ impl ZaloGuiApp {
                     // Worker đã snapshot DB acc cũ trước khi switch — flush pending
                     // ở đây phòng trường hợp GUI còn draft treo chưa kịp lưu.
                     self.flush_group_note_pending();
+                    self.clear_map_cache_and_viewer();
                     self.is_logged_in = true;
                     self.has_saved_credentials_cached = true;
                     self.pending_add_account_uin = None;
@@ -5399,6 +5451,19 @@ impl ZaloGuiApp {
                     } else {
                         push_pending_texture_upload(&mut self.pending_texture_uploads, key, image);
                     }
+                }
+                GuiEvent::MapImageReady { key, image } => {
+                    self.loading_maps.remove(&key);
+                    self.failed_maps.remove(&key);
+                    if self.map_textures.len() >= 64 && !self.map_textures.contains_key(&key) {
+                        self.map_textures.clear();
+                    }
+                    let tex = ctx.load_texture(&key, image, TextureOptions::LINEAR);
+                    self.map_textures.insert(key, tex);
+                }
+                GuiEvent::MapImageFailed { key, error } => {
+                    self.loading_maps.remove(&key);
+                    self.failed_maps.insert(key, error);
                 }
                 GuiEvent::StickerImageFailed { key, permanent } => {
                     if handle_sticker_fetch_failure_ex(
@@ -7990,6 +8055,7 @@ impl ZaloGuiApp {
             self.pending_add_account_uin = Some(self.user_uin.clone());
         }
         self.is_logged_in = false;
+        self.clear_map_cache_and_viewer();
         self.user_name.clear();
         self.user_uin.clear();
         crate::account_manager::set_active_uin("");

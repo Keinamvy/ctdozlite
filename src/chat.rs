@@ -195,6 +195,8 @@ pub struct ChatMessage {
     pub photo_original_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_src: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<crate::location::LocationData>,
     /// Rich card payload for OA (`chat.list.action`), ZInstant/MiniApp (`chat.webcontent`), ECard, or banner notices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oa_card: Option<OaRichCard>,
@@ -218,7 +220,41 @@ pub struct ChatMessage {
     pub edited: bool,
 }
 
+/// Return `true` when `text` is a recall, delete, or vanish tombstone placeholder
+/// that must never expose structured or parsed location metadata.
+pub fn is_location_tombstone_text(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "[Tin nhắn đã thu hồi]"
+            | "[Tin nhắn đã bị xóa]"
+            | "[Tin nhắn đã tự xóa]"
+            | VANISH_EXPIRED_TEXT
+    )
+}
+
 impl ChatMessage {
+    /// Resolve geographic location metadata from either the structured `location`
+    /// field or a conservative fallback parse of `text` / `link_url`.
+    ///
+    /// Recalled, deleted, and vanished tombstone messages always return `None`.
+    pub fn resolved_location(&self) -> Option<crate::location::LocationData> {
+        if is_location_tombstone_text(&self.text)
+            || (self.is_outgoing && self.text.trim().starts_with("[Đã thu hồi]"))
+        {
+            return None;
+        }
+        if let Some(ref loc) = self.location {
+            if crate::location::is_valid_coords(loc.lat, loc.lon) {
+                return Some(loc.clone());
+            }
+        }
+        crate::location::extract_location_from_text(&self.text).or_else(|| {
+            self.link_url
+                .as_deref()
+                .and_then(crate::location::extract_location_from_text)
+        })
+    }
+
     pub fn merge_message_metadata(&mut self, incoming: &Self) -> bool {
         let previous_mentions = self.resolved_mention_uids.clone();
         self.resolved_mention_uids
@@ -229,6 +265,7 @@ impl ChatMessage {
             self.unread_policy.clone(),
             self.delivery,
             self.history_source.clone(),
+            self.location.clone(),
         );
         if incoming.kind != crate::message_model::MessageKind::Unknown {
             self.kind = incoming.kind;
@@ -253,6 +290,31 @@ impl ChatMessage {
         }
         if incoming.history_source.is_some() {
             self.history_source = incoming.history_source.clone();
+        }
+        if !is_location_tombstone_text(&self.text) {
+            match (&mut self.location, &incoming.location) {
+                (None, Some(inc)) => {
+                    self.location = Some(inc.clone());
+                }
+                (Some(cur), Some(inc)) => {
+                    if cur.label.is_none() && inc.label.is_some() {
+                        cur.label = inc.label.clone();
+                    }
+                    if cur.address.is_none() && inc.address.is_some() {
+                        cur.address = inc.address.clone();
+                    }
+                    if cur.thumb_url.is_none() && inc.thumb_url.is_some() {
+                        cur.thumb_url = inc.thumb_url.clone();
+                    }
+                    if cur.map_url.is_none() && inc.map_url.is_some() {
+                        cur.map_url = inc.map_url.clone();
+                    }
+                    if inc.is_live {
+                        cur.is_live = true;
+                    }
+                }
+                _ => {}
+            }
         }
         let gained_media_group = self.media_group.is_none() && incoming.media_group.is_some();
         if gained_media_group {
@@ -283,6 +345,7 @@ impl ChatMessage {
                     self.unread_policy.clone(),
                     self.delivery,
                     self.history_source.clone(),
+                    self.location.clone(),
                 )
     }
 
@@ -830,9 +893,11 @@ pub fn is_vanished_message(msg: &ChatMessage) -> bool {
 /// Giữ `id`/`ts`/`sender` để merge/dedup/history không vỡ.
 pub fn apply_vanish_expiry(msg: &mut ChatMessage) -> bool {
     if is_vanished_message(msg) {
+        msg.location = None;
         return false;
     }
     msg.text = VANISH_EXPIRED_TEXT.to_string();
+    msg.kind = crate::message_model::MessageKind::Text;
     msg.translation = None;
     msg.link_url = None;
     msg.link_title = None;
@@ -846,6 +911,7 @@ pub fn apply_vanish_expiry(msg: &mut ChatMessage) -> bool {
     msg.oa_card = None;
     msg.media_group = None;
     msg.media_size = None;
+    msg.location = None;
     true
 }
 
@@ -1521,6 +1587,7 @@ pub(crate) fn apply_recall_merge(existing: &mut ChatMessage, incoming_text: &str
         existing.sticker_type = None;
         existing.oa_card = None;
         existing.media_group = None;
+        existing.location = None;
         return;
     }
     if inc_trim == "[Tin nhắn đã thu hồi]" {
@@ -1698,6 +1765,10 @@ pub fn merge_thread_into(
                 && msg.kind != crate::message_model::MessageKind::Recall
             {
                 existing_msg.kind = msg.kind;
+            }
+            if existing_msg.location.is_none() && msg.location.is_some() {
+                existing_msg.location = msg.location;
+                existing_msg.kind = crate::message_model::MessageKind::Location;
             }
             if existing_msg.history_source.is_none() && msg.history_source.is_some() {
                 existing_msg.history_source = msg.history_source;
@@ -9281,9 +9352,15 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
     {
         sticker_meta = extract_sticker_info(it);
     }
-    let (link_url, mut link_title, link_desc, mut link_thumb, mut link_src) = raw_content_val
-        .map(extract_link_info)
-        .unwrap_or((None, None, None, None, None));
+    let is_location_type = crate::location::is_location_msg_type(&msg_type);
+    let (mut link_url, mut link_title, mut link_desc, mut link_thumb, mut link_src) =
+        if is_location_type {
+            (None, None, None, None, None)
+        } else {
+            raw_content_val
+                .map(extract_link_info)
+                .unwrap_or((None, None, None, None, None))
+        };
 
     let mut content = raw_content_val
         .and_then(extract_content_text)
@@ -9296,6 +9373,7 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         link_src = Some("Thoại Zalo".to_string());
     }
     let is_video_msg = !is_voice_msg
+        && !is_location_type
         && (matches!(
             msg_type.as_str(),
             "chat.video" | "video" | "18" | "chat.video.msg"
@@ -9316,13 +9394,52 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         link_src = Some("Video Zalo".to_string());
     }
     let is_undo_type = matches!(msg_type.as_str(), "chat.undo" | "undo" | "31");
-    let oa_card = if !is_voice_msg && !is_video_msg && !is_undo_type && sticker_meta.is_none() {
+    let wire_location =
+        if !is_voice_msg && !is_video_msg && !is_undo_type && sticker_meta.is_none() {
+            crate::location::extract_location_from_wire(raw_content_val, it, &msg_type)
+        } else {
+            None
+        };
+    let is_explicit_non_location_card = matches!(
+        msg_type.as_str(),
+        "chat.list.action"
+            | "chat.webcontent"
+            | "chat.webcontent.v2"
+            | "chat.ecard"
+            | "chat.photo"
+            | "photo"
+            | "2"
+            | "11"
+            | "chat.file"
+            | "file"
+            | "19"
+            | "share.file"
+    );
+    let is_location_msg = !is_voice_msg
+        && !is_video_msg
+        && !is_undo_type
+        && sticker_meta.is_none()
+        && (is_location_type || (wire_location.is_some() && !is_explicit_non_location_card));
+    if is_location_msg {
+        link_url = None;
+        link_title = None;
+        link_desc = None;
+        link_thumb = None;
+        link_src = None;
+    }
+    let oa_card = if !is_voice_msg
+        && !is_video_msg
+        && !is_undo_type
+        && !is_location_msg
+        && sticker_meta.is_none()
+    {
         extract_oa_rich_card(&msg_type, raw_content_val)
     } else {
         None
     };
     let is_link_card_msg = !is_voice_msg
         && !is_video_msg
+        && !is_location_msg
         && oa_card.is_none()
         && (matches!(
             msg_type.as_str(),
@@ -9338,6 +9455,7 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
             )));
 
     let is_photo_msg = !is_video_msg
+        && !is_location_msg
         && !is_link_card_msg
         && oa_card.is_none()
         && (matches!(msg_type.as_str(), "chat.photo" | "photo" | "2" | "11")
@@ -9346,6 +9464,7 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
             || link_thumb.as_deref().is_some_and(is_zalo_photo_cdn_url));
     let is_file_msg = !is_voice_msg
         && !is_video_msg
+        && !is_location_msg
         && oa_card.is_none()
         && (matches!(
             msg_type.as_str(),
@@ -9467,6 +9586,9 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         }
     }
 
+    if content.is_empty() && is_location_msg {
+        content = "[Vị trí]".to_string();
+    }
     if content.is_empty() {
         content = match msg_type.as_str() {
             "chat.sticker" | "sticker" | "4" | "5" | "13" => "[Nhãn dán]".to_string(),
@@ -9474,7 +9596,9 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
             "chat.voice" | "voice" | "3" => "[Tin nhắn thoại]".to_string(),
             "chat.video" | "video" | "18" => "[Video]".to_string(),
             "chat.file" | "file" | "19" => "[Tập tin]".to_string(),
-            "chat.location" | "location" | "17" | "24" => "[Vị trí]".to_string(),
+            "chat.location" | "chat.location.new" | "location" | "17" | "24" => {
+                "[Vị trí]".to_string()
+            }
             "chat.contact" | "contact" | "6" => "[Danh thiếp]".to_string(),
             "chat.undo" | "undo" | "20" | "31" => "[Tin nhắn đã thu hồi]".to_string(),
             "chat.recommended" | "share.file" => "[Chia sẻ]".to_string(),
@@ -9502,6 +9626,23 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
                 }
             }
         };
+    }
+
+    let location = if is_undo_type {
+        None
+    } else {
+        wire_location
+            .or_else(|| crate::location::extract_location_from_text(&content))
+            .or_else(|| {
+                link_url
+                    .as_deref()
+                    .and_then(crate::location::extract_location_from_text)
+            })
+    };
+    if let Some(ref loc) = location {
+        if content.is_empty() || content == "[Vị trí]" {
+            content = loc.summary_text();
+        }
     }
 
     let (undo_server_id, undo_client_id) = if is_undo_type {
@@ -9719,6 +9860,8 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         crate::message_model::MessageKind::Video
     } else if is_file_msg {
         crate::message_model::MessageKind::File
+    } else if is_location_msg {
+        crate::message_model::MessageKind::Location
     } else if msg_type == "chat.list.action"
         || oa_card
             .as_ref()
@@ -9735,6 +9878,8 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         crate::message_model::MessageKind::Link
     } else if is_photo_msg {
         crate::message_model::MessageKind::Photo
+    } else if location.is_some() {
+        crate::message_model::MessageKind::Location
     } else if link_url.is_some()
         && (link_title.is_some() || link_thumb.is_some() || link_desc.is_some())
     {
@@ -9774,6 +9919,7 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         link_desc,
         link_thumb,
         link_src,
+        location,
         oa_card,
         media_group: if is_photo_msg {
             raw_content_val.and_then(MediaGroupLayout::from_content)
@@ -10149,6 +10295,10 @@ pub fn merge_previews(threads: &mut Vec<Thread>, resp: &Value) {
                             existing.kind = parsed.kind;
                         }
                     }
+                    if existing.location.is_none() && parsed.location.is_some() {
+                        existing.location = parsed.location;
+                        existing.kind = crate::message_model::MessageKind::Location;
+                    }
                     if !parsed.reactions.is_empty() {
                         existing.reactions = parsed.reactions;
                     }
@@ -10308,6 +10458,10 @@ pub fn merge_group_history(thread: &mut Thread, resp: &Value) {
                     {
                         existing.kind = m.kind;
                     }
+                }
+                if existing.location.is_none() && m.location.is_some() {
+                    existing.location = m.location;
+                    existing.kind = crate::message_model::MessageKind::Location;
                 }
                 identities.insert(existing, row);
             } else {

@@ -7268,6 +7268,7 @@ impl ZaloGuiApp {
                                                 || self.forward_msg.is_some()
                                                 || self.mention_profile_sheet.is_some()
                                                 || self.image_viewer.is_some()
+                                                || self.map_viewer.is_some()
                                                 || self.video_player.is_some()
                                                 || self.doc_viewer.is_some()
                                                 || self.edit_history_open.is_some();
@@ -7378,6 +7379,11 @@ impl ZaloGuiApp {
                                                             )
                                                         })
                                                     });
+                                                    let mut map_cache = MapCacheState {
+                                                        textures: &self.map_textures,
+                                                        loading: &mut self.loading_maps,
+                                                        failed: &mut self.failed_maps,
+                                                    };
                                                     if let Some(action) = render_chat_bubble(
                                                         ui,
                                                         msg,
@@ -7391,6 +7397,7 @@ impl ZaloGuiApp {
                                                         &self.sticker_textures,
                                                         &mut self.loading_stickers,
                                                         &self.failed_stickers,
+                                                        &mut map_cache,
                                                         &self.emoji_textures,
                                                         idx,
                                                         &album,
@@ -7803,6 +7810,27 @@ impl ZaloGuiApp {
                                         pan: Vec2::ZERO,
                                         gallery: Vec::new(),
                                         gallery_index: 0,
+                                    });
+                                }
+                                BubbleAction::OpenMapPopup {
+                                    lat,
+                                    lon,
+                                    title,
+                                    address,
+                                    sender,
+                                    time,
+                                } => {
+                                    self.map_viewer = Some(MapViewerModal {
+                                        lat,
+                                        lon,
+                                        center_lat: lat,
+                                        center_lon: lon,
+                                        zoom: 16,
+                                        drag_offset: Vec2::ZERO,
+                                        title,
+                                        address,
+                                        sender,
+                                        time,
                                     });
                                 }
                                 BubbleAction::OpenVideoPlayer {
@@ -9534,6 +9562,7 @@ impl ZaloGuiApp {
         self.render_reactions_dialog(ctx, pal);
         self.render_call_overlay(ctx, pal);
         self.render_image_viewer_modal(ctx, pal);
+        self.render_map_viewer_modal(ctx, pal);
         self.render_video_player_modal(ctx, pal);
         self.render_doc_viewer_modal(ctx, pal);
         self.render_phone_lookup_modal(ctx, pal);
