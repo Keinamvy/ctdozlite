@@ -1,6 +1,6 @@
 [package]
 name = "ctdozlite"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 authors = ["TIPC1110 <tienichpc1110@gmail.com>", "Đỗ Thành (thanhdo1110) <https://github.com/thanhdo1110>"]
 description = "Lightweight, high-performance native Zalo PC client written in Rust (zero Node.js, zero Electron)"

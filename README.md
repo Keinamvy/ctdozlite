@@ -23,11 +23,11 @@ Client Zalo Desktop thuần **Rust** (`eframe`/`egui` + `ratatui`), kết nối 
 
 ---
 
-## Có gì mới trong v0.1.5
+## Có gì mới trong v0.1.6
 
-v0.1.5 tái cấu trúc phần lớn ứng dụng, từ giao diện desktop và terminal đến đồng bộ lịch sử, quản lý tài khoản, lưu trữ và cập nhật. Bản này giảm công việc lặp khi đồng bộ và bắt buộc xác minh SHA-256 trước khi cài bản cập nhật.
+v0.1.6 hỗ trợ nhập bản sao lưu Zalo Desktop (`V2`), đồng bộ hai chiều hộp thư Ưu tiên / Khác, xem bản đồ tin nhắn vị trí, sửa 5 lỗi giao diện/ảnh/RAM khởi động ([#215](https://github.com/ctdoteam1110/ctdozlite/issues/215)–[#218](https://github.com/ctdoteam1110/ctdozlite/issues/218), [#245](https://github.com/ctdoteam1110/ctdozlite/issues/245)) cùng hàng loạt cải tiến độ ổn định trên Windows, Linux và macOS. Lưu ý: một số hình ảnh quá 14 ngày sẽ bị xoá khỏi CDN tạm của Zalo (HTTP `404`) và chỉ xem lại được từ bộ đệm cục bộ, bản sao lưu Zalo Desktop hoặc zCloud.
 
-Xem thay đổi và giới hạn còn lại trong [Changelog v0.1.5](CHANGELOG.md#015---2026-12-01).
+Xem thay đổi và giới hạn còn lại trong [Changelog v0.1.6](CHANGELOG.md#016---2026-12-08).
 
 ## ⚡ Hiệu năng thực tế (`v0.1.4`)
 
