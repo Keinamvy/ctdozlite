@@ -1834,3 +1834,45 @@ pub(super) fn context_menu_divider(ui: &mut egui::Ui, pal: &ThemePalette) {
         Stroke::new(1.0_f32, pal.border),
     );
 }
+
+/// Full-width clickable row with text selection disabled so child labels never steal hover/clicks with an I-beam cursor.
+pub fn clickable_row_with_bg(
+    ui: &mut egui::Ui,
+    hover_fill: Color32,
+    min_height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let resp = ui
+        .scope(|ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            ui.horizontal(|ui| {
+                ui.set_min_width(ui.available_width());
+                ui.set_min_height(min_height);
+                add_contents(ui);
+            })
+            .response
+        })
+        .inner
+        .interact(Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().set(
+            bg_idx,
+            egui::Shape::rect_filled(
+                resp.rect.expand2(Vec2::new(6.0, 2.0)),
+                Rounding::same(6.0),
+                hover_fill,
+            ),
+        );
+    }
+    resp
+}
+
+pub(super) fn clickable_full_row(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    clickable_row_with_bg(ui, pal.bg_hover, 26.0, add_contents)
+}

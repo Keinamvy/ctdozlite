@@ -193,9 +193,15 @@ pub fn session_snapshot_path(uin: &str) -> PathBuf {
     accounts_dir().join(format!("{uin}.json"))
 }
 
+const STARTUP_SNAPSHOT_EXTENSION: &str = "startup-migration";
+
 /// Saved thread-list snapshot of `uin` (`accounts/<uin>_threads.json`).
 pub fn threads_snapshot_path(uin: &str) -> PathBuf {
     accounts_dir().join(format!("{uin}_threads.json"))
+}
+
+pub fn pending_threads_snapshot_path(uin: &str) -> PathBuf {
+    threads_snapshot_path(uin).with_extension(STARTUP_SNAPSHOT_EXTENSION)
 }
 
 /// Private storage root of one account (`accounts/<uin>/`).
@@ -610,6 +616,12 @@ pub fn delete_saved_account_in(data_dir: &Path, uin: &str) -> Result<()> {
         if let Err(e) = remove_file_if_exists(&target) {
             errors.push(format!("{}: {e}", target.display()));
         }
+    }
+
+    let pending =
+        threads_snapshot_path_in(data_dir, uin).with_extension(STARTUP_SNAPSHOT_EXTENSION);
+    if let Err(e) = remove_file_if_exists(&pending) {
+        errors.push(format!("{}: {e}", pending.display()));
     }
 
     let account_subdir = dir.join(uin);

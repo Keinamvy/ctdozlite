@@ -45,7 +45,9 @@ use messages::*;
 use poll_card::*;
 use stickers::*;
 use theme::*;
-pub use theme::{emoji_to_tex_key, load_app_icon, lucide, REACTION_LIST};
+pub use crate::media::run_bounded_pipe_command;
+pub use modals::{clamp_progress_fraction, image_viewer_fetch_exhausted, toast_has_leading_icon};
+pub use theme::{clickable_row_with_bg, emoji_to_tex_key, load_app_icon, lucide, REACTION_LIST};
 pub use worker::WorkerCmd;
 #[cfg(windows)]
 pub use worker::{
@@ -733,6 +735,71 @@ pub enum BackupImageError {
     Permanent,
 }
 
+/// Request token tying an in-flight local SQLite page load to the selected account, conversation, and epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalHistoryRequest {
+    account: String,
+    thread_id: String,
+    epoch: u64,
+    sequence: u64,
+}
+
+impl LocalHistoryRequest {
+    pub fn new(account: &str, thread_id: &str, epoch: u64, sequence: u64) -> Self {
+        Self {
+            account: account.into(),
+            thread_id: thread_id.into(),
+            epoch,
+            sequence,
+        }
+    }
+
+    pub fn is_current(
+        &self,
+        pending: Option<&Self>,
+        account: &str,
+        thread_id: &str,
+        epoch: u64,
+    ) -> bool {
+        pending == Some(self) && self.targets(account, thread_id, epoch)
+    }
+
+    pub(super) fn targets(&self, account: &str, thread_id: &str, epoch: u64) -> bool {
+        self.account == account && self.thread_id == thread_id && self.epoch == epoch
+    }
+
+    pub(super) fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub(super) fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+/// Select the most recent non-hidden conversation when startup loads sidebar summaries without message bodies.
+pub fn startup_selected_thread_index(threads: &[Thread], hidden: &HashSet<String>) -> Option<usize> {
+    let newest = |thread: &Thread| {
+        crate::clock::normalize_ts_ms(
+            thread
+                .messages
+                .last()
+                .map_or(thread.presentation.last_message_ts, |m| m.ts),
+        )
+    };
+    threads
+        .iter()
+        .enumerate()
+        .filter(|(_, thread)| !thread.presentation.hidden && !hidden.contains(&thread.id))
+        .max_by_key(|(_, thread)| newest(thread))
+        .or_else(|| threads.iter().enumerate().max_by_key(|(_, thread)| newest(thread)))
+        .map(|(index, _)| index)
+}
+
 pub enum GuiEvent {
     /// Terminal response for a Settings authorization action.
     NotificationAuthorization {
@@ -776,6 +843,15 @@ pub enum GuiEvent {
     },
     LoginFailed(String),
     ThreadsUpdated(Vec<Thread>),
+    StartupThreadsLoaded {
+        account: String,
+        epoch: u64,
+        threads: Vec<Thread>,
+    },
+    LocalHistoryLoaded {
+        request: LocalHistoryRequest,
+        thread: Option<Thread>,
+    },
     /// A batch received directly from a live message transport.
     LiveThreadsUpdated(Vec<Thread>),
     /// Hydrated historical messages loaded from SQLite/cloud; merged for display without firing live triggers.
@@ -2360,6 +2436,9 @@ pub struct ZaloGuiApp {
     event_tx: Sender<GuiEvent>,
     /// (thread id, number of newest bubbles rendered) — see `CHAT_RENDER_STEP`.
     chat_render_window: (String, usize),
+    local_history_request: Option<LocalHistoryRequest>,
+    local_history_sequence: u64,
+    local_history_failed: bool,
     quote_jump: Option<QuoteJump>,
     /// Twemoji textures painted over emoji glyphs at the end of each frame.
     color_emoji: color_emoji::ColorEmoji,
@@ -2516,8 +2595,6 @@ impl ZaloGuiApp {
         );
         set_backup_media_scope(&user_uin);
 
-        // main() already read threads_cache.json and hydrated it from SQLite; reading, merging,
-        // hydrating and rewriting the cache again here doubled startup I/O.
         let mut threads = initial_threads;
         if let Some(li) = session.login.as_ref() {
             if !li.send2me_id.is_empty() {
@@ -2551,21 +2628,8 @@ impl ZaloGuiApp {
                     .map(|t| t.id.clone()),
             );
         }
-        let selected_thread_index = threads
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                !loaded_settings.hidden_threads.contains(&t.id) && !t.presentation.hidden
-            })
-            .max_by_key(|(_, t)| t.messages.last().map(|m| m.ts).unwrap_or(0))
-            .or_else(|| {
-                threads
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(_, t)| t.messages.last().map(|m| m.ts).unwrap_or(0))
-            })
-            .map(|(idx, _)| idx)
-            .unwrap_or(0);
+        let selected_thread_index =
+            startup_selected_thread_index(&threads, &loaded_settings.hidden_threads).unwrap_or(0);
         let startup_sched_db = crate::store::db_path_for_account(&user_uin);
         let cfg_res = crate::app_lock::AppLockConfig::load_default();
         let has_creds = crate::account_manager::has_any_saved_credentials();
@@ -2813,6 +2877,9 @@ impl ZaloGuiApp {
             event_rx: rx,
             event_tx: tx.clone(),
             chat_render_window: (String::new(), CHAT_RENDER_STEP),
+            local_history_request: None,
+            local_history_sequence: 0,
+            local_history_failed: false,
             quote_jump: None,
             color_emoji: Default::default(),
             ime_active: false,
@@ -2961,9 +3028,15 @@ pub(crate) fn can_attempt_sticker_fetch(
 }
 
 /// Canonical cache key for photo/link thumbnails so `.jxl` and `.jpg` variants share one texture and cache file.
-pub(crate) fn thumb_cache_key(url: &str) -> String {
+pub fn thumb_cache_key(url: &str) -> String {
     let canonical = crate::store::jxl_to_jpg_url(url);
     media_texture_key("thumb_", &canonical)
+}
+
+/// Canonical cache key for full-resolution image viewer textures so `.jxl` and `.jpg` share one cache entry.
+pub fn hd_cache_key(url: &str) -> String {
+    let canonical = crate::store::jxl_to_jpg_url(url);
+    media_texture_key("hd_", &canonical)
 }
 
 fn media_texture_key(prefix: &str, url: &str) -> String {
@@ -3681,8 +3754,12 @@ impl ZaloGuiApp {
         let new_tid = self.threads[new_index].id.clone();
         if old_tid == new_tid {
             self.selected_thread_index = new_index;
+            if self.local_history_failed {
+                self.local_history_request = None;
+            }
             return;
         }
+        self.local_history_request = None;
         if let Some(em) = self.editing_message.take() {
             self.input_message = em.draft;
         }
@@ -3692,6 +3769,37 @@ impl ZaloGuiApp {
         self.filter_starred_only = false;
         self.force_scroll_to_bottom = true;
         self.chat_render_window = (new_tid, CHAT_RENDER_STEP);
+    }
+
+    pub(super) fn load_selected_local_history(&mut self) {
+        if !self.is_logged_in {
+            return;
+        }
+        let Some(thread) = self.threads.get(self.selected_thread_index) else {
+            return;
+        };
+        let Some(worker) = WORKER_TX.get() else {
+            return;
+        };
+        let epoch = crate::account_manager::account_epoch();
+        if self
+            .local_history_request
+            .as_ref()
+            .is_some_and(|r| r.targets(&self.user_uin, &thread.id, epoch))
+        {
+            return;
+        }
+        self.local_history_sequence = self.local_history_sequence.wrapping_add(1);
+        let request = LocalHistoryRequest::new(
+            &self.user_uin,
+            &thread.id,
+            epoch,
+            self.local_history_sequence,
+        );
+        if worker.send(WorkerCmd::LoadLocalHistory(request.clone())).is_ok() {
+            self.local_history_request = Some(request);
+            self.local_history_failed = false;
+        }
     }
 
     /// Tải lại badge nháp + list reminder từ DB acc hiện tại (WaveA1).
@@ -4208,6 +4316,8 @@ impl ZaloGuiApp {
             watch.clear();
         }
         self.selected_thread_index = 0;
+        self.local_history_request = None;
+        self.local_history_failed = false;
         self.unlocked_hidden_threads.clear();
         self.hidden_pin_modal = None;
         self.hidden_pin_search_cache = (String::new(), false);
@@ -4356,6 +4466,7 @@ impl ZaloGuiApp {
             {
                 continue;
             }
+            let startup_summaries = matches!(&event, GuiEvent::StartupThreadsLoaded { .. });
             let live_delivery = matches!(&event, GuiEvent::LiveThreadsUpdated(_));
             let is_history_delivery = matches!(&event, GuiEvent::HistoryThreadsLoaded { .. });
             if let GuiEvent::HistoryThreadsLoaded { account_uin, .. } = &event {
@@ -4366,6 +4477,19 @@ impl ZaloGuiApp {
                     continue;
                 }
             }
+            let event = match event {
+                GuiEvent::StartupThreadsLoaded {
+                    account,
+                    epoch,
+                    threads,
+                } => {
+                    if self.user_uin != account || crate::account_manager::account_epoch() != epoch {
+                        continue;
+                    }
+                    GuiEvent::ThreadsUpdated(threads)
+                }
+                event => event,
+            };
             match event {
                 GuiEvent::NotificationAuthorization { request_id, result } => {
                     self.notification_authorization.finish(request_id, result);
@@ -4417,6 +4541,10 @@ impl ZaloGuiApp {
                                     self.threads.push(incoming);
                                 }
                             }
+                            self.local_history_request = None;
+                            self.local_history_failed = false;
+                            self.hydrated_threads.clear();
+                            self.history_reached_start.clear();
                             format!("Đã nhập {} tin nhắn · {} tệp · {} loại chưa hỗ trợ · {} tệp không có trong sao lưu{}", report.messages_added, report.media_added, report.unsupported_records, report.missing_media, if refreshed { "" } else { " · Không thể làm mới hội thoại, hãy mở lại ứng dụng" })
                         }
                         Err(error) => format!("Không thể nhập bản sao lưu: {error}"),
@@ -4486,6 +4614,8 @@ impl ZaloGuiApp {
                         self.history_reached_start.clear();
                         self.hydrated_threads.clear();
                         self.hydrating_threads.clear();
+                        self.local_history_request = None;
+                        self.local_history_failed = false;
                         self.vanish_user_disabled.clear();
                         self.draft_map.clear();
                         self.draft_reply_map.clear();
@@ -4517,6 +4647,29 @@ impl ZaloGuiApp {
                 GuiEvent::SettingsFlushed => {
                     self.finish_windows_quit(ctx);
                     break;
+                }
+                GuiEvent::StartupThreadsLoaded { .. } => {}
+                GuiEvent::LocalHistoryLoaded { request, thread } => {
+                    let Some(selected) = self.threads.get_mut(self.selected_thread_index) else {
+                        continue;
+                    };
+                    if !request.is_current(
+                        self.local_history_request.as_ref(),
+                        &self.user_uin,
+                        &selected.id,
+                        crate::account_manager::account_epoch(),
+                    ) {
+                        continue;
+                    }
+                    if let Some(page) = thread {
+                        ensure_cjk_font(ctx, thread_texts(std::slice::from_ref(&page)));
+                        crate::chat::merge_thread_into(selected, page, true);
+                    } else {
+                        self.local_history_failed = true;
+                        self.show_toast(
+                            "Không tải được tin nhắn đã lưu. Chọn lại hội thoại để thử lại.",
+                        );
+                    }
                 }
                 GuiEvent::ThreadsUpdated(updates)
                 | GuiEvent::LiveThreadsUpdated(updates)
@@ -4956,7 +5109,13 @@ impl ZaloGuiApp {
                                 self.selected_thread_index = idx;
                             }
                         }
-                        if self.selected_thread_index >= self.threads.len() {
+                        if startup_summaries && active_tid.is_empty() {
+                            self.selected_thread_index = startup_selected_thread_index(
+                                &self.threads,
+                                &self.settings.hidden_threads,
+                            )
+                            .unwrap_or(0);
+                        } else if self.selected_thread_index >= self.threads.len() {
                             self.selected_thread_index = self.threads.len().saturating_sub(1);
                         }
                         // A merge may bring a stale history total; the event ledger is authoritative.
@@ -4966,7 +5125,7 @@ impl ZaloGuiApp {
                             }
                         }
                         self.refresh_vanish_watch();
-                        if !is_history_delivery {
+                        if !is_history_delivery && !startup_summaries {
                             self.persist_threads_async();
                         }
                         // Script on_message/on_keyword: gate rẻ theo DB rồi chạy trên RAM snapshot.
@@ -5026,7 +5185,14 @@ impl ZaloGuiApp {
                     self.unread_counts.clear();
                     self.reaction_unread_counts.clear();
                     self.notified_msg_ids.clear();
+                    self.history_reached_start.clear();
+                    self.hydrated_threads.clear();
+                    self.hydrating_threads.clear();
+                    self.local_history_request = None;
+                    self.local_history_failed = false;
                     self.selected_thread_index = 0;
+        self.local_history_request = None;
+        self.local_history_failed = false;
                     // Sweep không còn gì để quét — clear để đổi acc sau không quét nhầm (#875).
                     if let Ok(mut watch) = VANISH_THREADS.lock() {
                         watch.clear();
@@ -5088,10 +5254,14 @@ impl ZaloGuiApp {
                     // thread khôi phục từ SQLite, không giữ watch của acc cũ (#875).
                     self.refresh_vanish_watch();
                     self.selected_thread_index = 0;
+        self.local_history_request = None;
+        self.local_history_failed = false;
                     self.status_msg = format!("Đã chuyển sang tài khoản {name}");
                     self.history_reached_start.clear();
                     self.hydrated_threads.clear();
                     self.hydrating_threads.clear();
+                    self.local_history_request = None;
+                    self.local_history_failed = false;
                     self.vanish_user_disabled.clear();
                     // Group Workspace cache theo tài khoản cũ → xoá để nạp lại từ DB mới.
                     self.group_note_drafts.clear();
@@ -5817,20 +5987,24 @@ impl ZaloGuiApp {
                     self.failed_maps.insert(key, error);
                 }
                 GuiEvent::StickerImageFailed { key, permanent } => {
-                    if handle_sticker_fetch_failure_ex(
+                    let remove_tex = handle_sticker_fetch_failure_ex(
                         &mut self.loading_stickers,
                         &mut self.failed_stickers,
                         &key,
                         std::time::Instant::now(),
                         permanent,
-                    ) {
+                    );
+                    if remove_tex {
                         remove_cached_texture(
                             &mut self.sticker_textures,
                             &mut self.texture_lru,
                             &mut self.last_frame_textures,
                             &key,
                         );
-                        ctx.request_repaint();
+                    }
+                    ctx.request_repaint();
+                    if !permanent && !is_sticker_fetch_exhausted(&self.failed_stickers, &key) {
+                        ctx.request_repaint_after(STICKER_RETRY_COOLDOWN);
                     }
                 }
                 GuiEvent::BackupImageFetched { scope, key, result } => {
@@ -8612,6 +8786,8 @@ impl ZaloGuiApp {
         self.reset_archived_chat_state(None);
         self.threads.clear();
         self.selected_thread_index = 0;
+        self.local_history_request = None;
+        self.local_history_failed = false;
         self.clear_pending_texture_uploads();
         self.qr_texture = None;
         self.login_tab = LoginTab::QrCode;

@@ -394,14 +394,6 @@ fn main() -> Result<()> {
         if !startup_uin.is_empty() {
             let _ = account_manager::save_current_account_snapshot(startup_uin);
         }
-        let mut initial_threads = chat::load_threads_cache_for(startup_uin);
-        // Hydrate từ đúng account DB (read-point/vanish/note lưu theo acc, #119).
-        let startup_db = store::db_path_for_account(startup_uin);
-        store::load_history_into_threads(
-            &startup_db,
-            &mut initial_threads,
-            store::MessageStore::PRELOAD_MSGS,
-        );
 
         let app_session = s;
         // Borrowed, not moved: the guard (and its lock) must outlive the creator closure.
@@ -418,7 +410,7 @@ fn main() -> Result<()> {
                     cc,
                     app_session,
                     dev_mode,
-                    initial_threads,
+                    Vec::new(),
                 )))
             }),
         )

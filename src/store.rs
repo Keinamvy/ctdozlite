@@ -178,8 +178,13 @@ pub struct StoredThread {
 /// metadata or original text from this row (gui.rs:1908).
 pub const VANISH_TOMBSTONE_JSON: &str = r#"{"vanished":true}"#;
 
-
 const SCHEMA_VERSION: i64 = 7;
+
+#[derive(Deserialize)]
+struct ImportedSnapshotMessage {
+    original_owner: bool,
+    message: ChatMessage,
+}
 
 pub struct MessageStore {
     pub conn: Connection,
@@ -306,6 +311,25 @@ impl MessageStore {
                 started_at_sec INTEGER NOT NULL
             );",
         )?;
+        let has_snapshot_column: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'startup_snapshot_json')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_snapshot_column {
+            if let Err(error) = conn.execute_batch(
+                "ALTER TABLE messages ADD COLUMN startup_snapshot_json TEXT NOT NULL DEFAULT ''",
+            ) {
+                let exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'startup_snapshot_json')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    return Err(error.into());
+                }
+            }
+        }
         // Migration: vanish columns / side table on DBs created before vanish slice.
         Self::ensure_vanish_schema(conn)?;
         // Group workspace tables (notes + keyword watch): safe re-run on old DBs.
@@ -1632,7 +1656,8 @@ impl MessageStore {
         if rows == 0 {
             if is_tombstone {
                 self.conn.execute(
-                    "UPDATE messages SET raw_json = ?1, msg_type = ?2, text = ?4 WHERE msg_id = ?3 AND thread_id = ?5",
+                    "UPDATE messages SET raw_json = ?1, msg_type = ?2, text = ?4,
+                         startup_snapshot_json = '' WHERE msg_id = ?3 AND thread_id = ?5",
                     params![
                         VANISH_TOMBSTONE_JSON,
                         msg.msg_type,
@@ -2177,13 +2202,232 @@ impl MessageStore {
         }
     }
 
-    /// Hydrate `threads` with persisted threads and message history from SQLite.
-    /// Returns the total number of messages loaded into `threads`.
-    pub fn hydrate_threads(
+    /// Import legacy snapshot rows without retaining message bodies in the sidebar.
+    pub fn ingest_startup_snapshot(
+        &mut self,
+        reader: impl std::io::Read,
+    ) -> Result<Vec<Thread>> {
+        struct SnapshotVisitor<'a>(&'a mut MessageStore);
+
+        impl<'de> serde::de::Visitor<'de> for SnapshotVisitor<'_> {
+            type Value = Vec<Thread>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a conversation snapshot array")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut sequence: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut summaries = Vec::new();
+                while let Some(mut thread) = sequence.next_element::<Thread>()? {
+                    if thread.id.is_empty() || thread.id == "0" {
+                        continue;
+                    }
+                    crate::chat::repair_poll_notices(std::slice::from_mut(&mut thread));
+                    thread.refresh_sidebar_presentation();
+                    if thread.preview.is_empty() {
+                        if let Some(last) = thread.messages.iter().max_by_key(|m| m.ts) {
+                            thread.preview = last
+                                .text
+                                .chars()
+                                .take(512)
+                                .collect::<String>()
+                                .replace('\n', " ");
+                            thread.time = last.time.clone();
+                        }
+                    }
+                    self.0
+                        .persist_snapshot_thread(&thread)
+                        .map_err(serde::de::Error::custom)?;
+                    thread.messages = Vec::new();
+                    summaries.push(thread);
+                }
+                crate::chat::deduplicate_threads(&mut summaries, None);
+                Ok(summaries)
+            }
+        }
+
+        let mut json = serde_json::Deserializer::from_reader(std::io::BufReader::new(reader));
+        let summaries = serde::Deserializer::deserialize_seq(&mut json, SnapshotVisitor(self))?;
+        json.end()?;
+        Ok(summaries)
+    }
+
+    fn persist_snapshot_thread(&mut self, thread: &Thread) -> Result<()> {
+        self.conn.execute_batch("BEGIN")?;
+        let result = (|| -> Result<()> {
+            let exists: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM threads WHERE thread_id = ?1)",
+                [&thread.id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                let stored = StoredThread {
+                    thread_id: thread.id.clone(),
+                    name: thread.name.clone(),
+                    is_group: thread.is_group,
+                    last_ts: thread.presentation.last_message_ts,
+                    vanish_duration_sec: thread.vanish.as_ref().map_or(0, |v| v.duration_sec),
+                    vanish_started_at_sec: thread.vanish.as_ref().map_or(0, |v| v.started_at_sec),
+                    last_read_msg_id: thread.unread.last_seen_id.clone().unwrap_or_default(),
+                };
+                self.upsert_thread_inner(&stored, true, thread.presentation.contact_name)?;
+            }
+            for message in thread.messages.iter().filter(|m| m.text != "sendBubbleMessage") {
+                let id = if message.id.is_empty() {
+                    format!("{}_{}", thread.id, message.ts)
+                } else {
+                    message.id.clone()
+                };
+                self.persist_snapshot_message(thread, message, &id)?;
+            }
+            self.conn.execute_batch("COMMIT")?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        result
+    }
+
+    fn persist_snapshot_message(
+        &mut self,
+        thread: &Thread,
+        message: &ChatMessage,
+        id: &str,
+    ) -> Result<()> {
+        use rusqlite::OptionalExtension;
+
+        let existing = self
+            .conn
+            .query_row(
+                "SELECT thread_id, COALESCE(raw_json, ''), startup_snapshot_json
+             FROM messages WHERE msg_id = ?1",
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let original_owner = if let Some((owner, raw, saved)) = existing {
+            if raw.trim() == VANISH_TOMBSTONE_JSON || crate::chat::is_vanished_message(message) {
+                return Ok(());
+            }
+            let original_owner = serde_json::from_str::<ImportedSnapshotMessage>(&saved)
+                .is_ok_and(|snapshot| snapshot.original_owner);
+            if owner != thread.id {
+                if !original_owner || thread.is_group || !thread.name.contains("Cloud của tôi")
+                {
+                    return Ok(());
+                }
+                self.conn.execute(
+                    "UPDATE messages SET thread_id = ?1 WHERE msg_id = ?2",
+                    params![thread.id, id],
+                )?;
+            } else if !saved.is_empty() {
+                return Ok(());
+            }
+            original_owner
+        } else {
+            let mut stored = StoredMessage::from(message);
+            stored.msg_id = id.to_owned();
+            stored.thread_id.clone_from(&thread.id);
+            self.upsert_message(&stored)?;
+            if crate::chat::is_vanished_message(message) {
+                return Ok(());
+            }
+            true
+        };
+
+        let complete = serde_json::json!({ "original_owner": original_owner, "message": message });
+        self.conn.execute(
+            "UPDATE messages SET startup_snapshot_json = ?1 WHERE msg_id = ?2",
+            params![complete.to_string(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn hydrate_gui_thread_summaries(
         &self,
         threads: &mut Vec<Thread>,
-        limit_per_thread: usize,
-    ) -> Result<usize> {
+        cloud_id: &str,
+    ) -> Result<()> {
+        fn set_current_cloud_id(threads: &mut [Thread], cloud_id: &str) -> bool {
+            let mut changed = false;
+            for thread in threads {
+                if !thread.is_group
+                    && thread.name.contains("Cloud của tôi")
+                    && thread.id != cloud_id
+                {
+                    thread.id = cloud_id.to_owned();
+                    changed = true;
+                }
+            }
+            changed
+        }
+
+        if !cloud_id.is_empty() {
+            set_current_cloud_id(threads, cloud_id);
+        }
+        self.hydrate_thread_summaries(threads)?;
+        if !cloud_id.is_empty() && set_current_cloud_id(threads, cloud_id) {
+            self.hydrate_thread_summaries(threads)?;
+        }
+        Ok(())
+    }
+
+    /// Populate sidebar fields without parsing raw JSON or loading message bodies.
+    pub fn hydrate_thread_summaries(&self, threads: &mut Vec<Thread>) -> Result<()> {
+        use rusqlite::OptionalExtension;
+
+        self.merge_stored_thread_metadata(threads)?;
+        let mut latest = self.conn.prepare(
+            "SELECT msg_id, COALESCE(sender_id, ''), COALESCE(sender_name, ''),
+                    COALESCE(substr(text, 1, 512), ''), ts, COALESCE(is_outgoing, 0)
+             FROM messages WHERE thread_id = ?1 ORDER BY ts DESC LIMIT 1",
+        )?;
+        for thread in threads {
+            let row = latest
+                .query_row([&thread.id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, bool>(5)?,
+                    ))
+                })
+                .optional()?;
+            if let Some((id, sender_id, sender, text, ts, outgoing)) = row {
+                let meta = &mut thread.presentation;
+                if thread.preview.is_empty() || ts > meta.last_message_ts {
+                    if !text.is_empty() {
+                        thread.preview = text.replace('\n', " ");
+                    }
+                    thread.time = crate::clock::message_time(ts);
+                    meta.last_message_ts = ts;
+                    meta.last_message_id = id;
+                    meta.last_sender = if sender.is_empty() {
+                        sender_id.clone()
+                    } else {
+                        sender
+                    };
+                    meta.last_sender_id = sender_id;
+                    meta.last_outgoing = outgoing;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_stored_thread_metadata(&self, threads: &mut Vec<Thread>) -> Result<()> {
         crate::chat::deduplicate_threads(threads, None);
 
         let stored_threads = self.all_threads_with_contact_flag().unwrap_or_default();
@@ -2265,6 +2509,18 @@ impl MessageStore {
             }
         }
 
+        Ok(())
+    }
+
+    /// Hydrate `threads` with persisted threads and message history from SQLite.
+    /// Returns the total number of messages loaded into `threads`.
+    pub fn hydrate_threads(
+        &self,
+        threads: &mut Vec<Thread>,
+        limit_per_thread: usize,
+    ) -> Result<usize> {
+        self.merge_stored_thread_metadata(threads)?;
+
         // Primary-key lookups for the messages actually in memory. This used to load every
         // (msg_id, thread_id) row in the database into a HashMap on each call. One transaction
         // around them: in autocommit every SELECT takes and drops the file lock, ~50 µs on
@@ -2277,18 +2533,33 @@ impl MessageStore {
         let mut owner_of = self
             .conn
             .prepare("SELECT thread_id FROM messages WHERE msg_id = ?1")?;
+        let mut snapshot_query = self
+            .conn
+            .prepare("SELECT startup_snapshot_json FROM messages WHERE msg_id = ?1")
+            .ok();
 
         let mut loaded_count = 0;
         for t in threads.iter_mut() {
-            let (_, added) = self.hydrate_thread_messages(t, limit_per_thread, &mut owner_of)?;
+            let (_, added) = self.hydrate_thread_messages(
+                t,
+                limit_per_thread,
+                &mut owner_of,
+                snapshot_query.as_mut(),
+            )?;
             loaded_count += added;
         }
+        drop(snapshot_query);
         drop(owner_of);
         if let Some(tx) = tx {
             tx.commit()?;
         }
         crate::chat::deduplicate_threads(threads, None);
         Ok(loaded_count)
+    }
+
+    /// Hydrate a bounded page for exactly one conversation.
+    pub fn hydrate_thread_page(&self, thread: &mut Thread, limit: usize) -> Result<usize> {
+        self.hydrate_single_thread(thread, limit)
     }
 
     /// Hydrate a single thread from SQLite without scanning other threads in the database.
@@ -2327,7 +2598,17 @@ impl MessageStore {
         let mut owner_of = self
             .conn
             .prepare("SELECT thread_id FROM messages WHERE msg_id = ?1")?;
-        let (raw_rows, _) = self.hydrate_thread_messages(thread, limit, &mut owner_of)?;
+        let mut snapshot_query = self
+            .conn
+            .prepare("SELECT startup_snapshot_json FROM messages WHERE msg_id = ?1")
+            .ok();
+        let (raw_rows, _) = self.hydrate_thread_messages(
+            thread,
+            limit,
+            &mut owner_of,
+            snapshot_query.as_mut(),
+        )?;
+        drop(snapshot_query);
         drop(owner_of);
         if let Some(tx) = tx {
             tx.commit()?;
@@ -2340,6 +2621,7 @@ impl MessageStore {
         t: &mut Thread,
         limit_per_thread: usize,
         owner_of: &mut rusqlite::Statement<'_>,
+        mut snapshot_query: Option<&mut rusqlite::Statement<'_>>,
     ) -> Result<(usize, usize)> {
         let mut loaded_count = 0;
         let before = t.messages.len();
@@ -2620,6 +2902,14 @@ impl MessageStore {
                         final_text = "[Video]".to_string();
                     }
                 }
+                let snapshot = snapshot_query.as_deref_mut().and_then(|query| {
+                    let json = query
+                        .query_row([&sm.msg_id], |row| row.get::<_, String>(0))
+                        .ok()?;
+                    serde_json::from_str::<ImportedSnapshotMessage>(&json)
+                        .ok()
+                        .map(|entry| entry.message)
+                });
                 let mut cm = ChatMessage {
                     id: sm.msg_id,
                     sender: if !sm.sender_name.is_empty() {
@@ -2660,7 +2950,7 @@ impl MessageStore {
                     media_group,
                     media_size,
 
-                    ..Default::default()
+                    ..snapshot.unwrap_or_default()
                 };
                 if let Some(wire) = backup_wire {
                     cm.wire_ref = crate::message_model::WireMessageRef::from_raw(&wire);

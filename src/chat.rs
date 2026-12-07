@@ -2042,6 +2042,46 @@ pub fn load_threads_cache_for(uin: &str) -> Vec<Thread> {
     Vec::new()
 }
 
+/// Restore the GUI sidebar and durably import any history still stored only in the snapshot.
+pub fn load_gui_thread_summaries(uin: &str, cloud_id: &str) -> anyhow::Result<Vec<Thread>> {
+    if !crate::account_manager::is_safe_uin(uin) {
+        return Ok(Vec::new());
+    }
+
+    let db_path = crate::store::db_path_for_account(uin);
+    let mut store = crate::store::MessageStore::open(&db_path)?;
+    let snapshot = crate::account_manager::threads_snapshot_path(uin);
+    let pending = crate::account_manager::pending_threads_snapshot_path(uin);
+    if !pending.exists() {
+        match std::fs::rename(&snapshot, &pending) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let mut summaries = Vec::new();
+    let mut has_pending = false;
+    for (source, importing) in [(&pending, true), (&snapshot, false)] {
+        match std::fs::File::open(source) {
+            Ok(file) => {
+                summaries.extend(store.ingest_startup_snapshot(file)?);
+                has_pending |= importing;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    store.hydrate_gui_thread_summaries(&mut summaries, cloud_id)?;
+    if has_pending {
+        let compact = serde_json::to_vec(&summaries)?;
+        crate::data_dir::write_private_atomic(&snapshot, &compact)?;
+        std::fs::remove_file(pending)?;
+    }
+    Ok(summaries)
+}
+
 /// Notice text for a `group.poll` event, from the localized template Zalo sends in
 /// `content.params.msg.vi` (`%1$s` = member name, `%2$s` = poll question). Without a
 /// template it falls back to a generic Vietnamese line. `None` if params are unreadable.
@@ -2084,7 +2124,7 @@ pub(crate) fn poll_notice_text(content: &Value, actor: &str) -> Option<String> {
 
 /// Cached threads saved before poll events were parsed hold them as "[Hình ảnh]" text.
 /// Rebuild the notice from the raw wire content kept in `wire_ref`.
-fn repair_poll_notices(threads: &mut [Thread]) {
+pub(crate) fn repair_poll_notices(threads: &mut [Thread]) {
     for msg in threads.iter_mut().flat_map(|t| t.messages.iter_mut()) {
         let is_poll =
             msg.wire_ref.original_type.as_ref().and_then(Value::as_str) == Some("group.poll");
@@ -8001,6 +8041,23 @@ pub async fn poll_new_messages(
     state: &mut PollState,
     threads: &mut Vec<Thread>,
 ) -> Result<()> {
+    poll_messages_and_previews(s, state, threads, true).await
+}
+
+pub(crate) async fn poll_gui_messages(
+    s: &Session,
+    state: &mut PollState,
+    threads: &mut Vec<Thread>,
+) -> Result<()> {
+    poll_messages_and_previews(s, state, threads, false).await
+}
+
+async fn poll_messages_and_previews(
+    s: &Session,
+    state: &mut PollState,
+    threads: &mut Vec<Thread>,
+    preload_group_history: bool,
+) -> Result<()> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -8039,30 +8096,32 @@ pub async fn poll_new_messages(
             merge_previews(threads, &preview_resp);
         }
     }
-    // 2b. Sync Cloud của tôi (`send2me_id`) and group conversations via `/api/cm/getrecentv2`
-    let send2me_id = s
-        .login
-        .as_ref()
-        .map(|l| l.send2me_id.clone())
-        .unwrap_or_default();
-    if !send2me_id.is_empty() {
-        if let Ok(cm_resp) = get_cloud_messages(s, &send2me_id, "0", false, 50).await {
-            if let Some(t) = threads.iter_mut().find(|t| t.id == send2me_id) {
-                merge_group_history(t, &cm_resp);
-            } else {
-                merge_previews(threads, &cm_resp);
+    if preload_group_history {
+        // 2b. Sync Cloud của tôi (`send2me_id`) and group conversations via `/api/cm/getrecentv2`
+        let send2me_id = s
+            .login
+            .as_ref()
+            .map(|l| l.send2me_id.clone())
+            .unwrap_or_default();
+        if !send2me_id.is_empty() {
+            if let Ok(cm_resp) = get_cloud_messages(s, &send2me_id, "0", false, 50).await {
+                if let Some(t) = threads.iter_mut().find(|t| t.id == send2me_id) {
+                    merge_group_history(t, &cm_resp);
+                } else {
+                    merge_previews(threads, &cm_resp);
+                }
             }
         }
-    }
-    let group_ids: Vec<String> = threads
-        .iter()
-        .filter(|t| t.is_group && !t.id.is_empty())
-        .map(|t| t.id.clone())
-        .collect();
-    for gid in group_ids {
-        if let Ok(cm_resp) = get_cloud_messages(s, &gid, "0", false, 50).await {
-            if let Some(t) = threads.iter_mut().find(|t| t.id == gid) {
-                merge_group_history(t, &cm_resp);
+        let group_ids: Vec<String> = threads
+            .iter()
+            .filter(|t| t.is_group && !t.id.is_empty())
+            .map(|t| t.id.clone())
+            .collect();
+        for gid in group_ids {
+            if let Ok(cm_resp) = get_cloud_messages(s, &gid, "0", false, 50).await {
+                if let Some(t) = threads.iter_mut().find(|t| t.id == gid) {
+                    merge_group_history(t, &cm_resp);
+                }
             }
         }
     }
