@@ -11577,22 +11577,22 @@ pub fn extract_mute_controls(data_node: &Value, now_unix: i64) -> Vec<MuteContro
             .get("duration")
             .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
             .unwrap_or(-1);
-        let mute_mode = d
-            .get("muteMode")
-            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-            .unwrap_or(1);
-        let start_time = d
-            .get("startTime")
-            .or_else(|| d.get("systemTime"))
-            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-            .unwrap_or(now_unix);
+        let normalize_sec = |ts: i64| if ts > 100_000_000_000 { ts / 1000 } else { ts };
+        let positive_i64 = |key: &str| {
+            d.get(key)
+                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                .filter(|&v| v > 0)
+                .map(normalize_sec)
+        };
+        let base_time = positive_i64("systemTime").or_else(|| positive_i64("startTime"));
+        let current_time = positive_i64("currentTime");
 
         let is_set = match act {
-            "set" => mute_mode == 1 && duration != 0,
+            "set" => duration != 0,
             "unset" => false,
             _ => {
                 let action_code = d.get("action").and_then(Value::as_i64).unwrap_or(1);
-                action_code == 1 && mute_mode == 1 && duration != 0
+                action_code == 1 && duration != 0
             }
         };
 
@@ -11616,7 +11616,13 @@ pub fn extract_mute_controls(data_node: &Value, now_unix: i64) -> Vec<MuteContro
                 settings_until: Some(-1),
             });
         } else {
-            let until = start_time.saturating_add(duration);
+            let until = match (current_time, base_time) {
+                (Some(cur), Some(base)) => {
+                    now_unix.saturating_add(duration.saturating_sub(cur.saturating_sub(base)))
+                }
+                (_, Some(base)) => base.saturating_add(duration),
+                (_, None) => now_unix.saturating_add(duration),
+            };
             if until > now_unix {
                 out.push(MuteControlEvent {
                     thread_id,
@@ -11624,14 +11630,6 @@ pub fn extract_mute_controls(data_node: &Value, now_unix: i64) -> Vec<MuteContro
                     muted: true,
                     muted_until: Some(until),
                     settings_until: Some(until),
-                });
-            } else {
-                out.push(MuteControlEvent {
-                    thread_id,
-                    is_group,
-                    muted: false,
-                    muted_until: None,
-                    settings_until: None,
                 });
             }
         }
