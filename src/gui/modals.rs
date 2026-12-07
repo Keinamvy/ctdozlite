@@ -4509,7 +4509,10 @@ impl ZaloGuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(RichText::new("Chia mục Ưu tiên").color(pal.text_primary).size(13.2));
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.split_priority_inbox, pal);
+                                                        if render_toggle_switch(ui, &mut self.settings.split_priority_inbox, pal).changed() {
+                                                            let enabled = self.settings.split_priority_inbox;
+                                                            self.on_split_priority_inbox_toggled(enabled, !enabled);
+                                                        }
                                                     });
                                                 });
                                             });

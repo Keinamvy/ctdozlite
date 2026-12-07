@@ -316,7 +316,7 @@ impl ZaloGuiApp {
                     // Navigation Icon 1: Tin nhắn (All / Active Chat)
                     let is_msg_nav = !self.feed_modal_open
                         && !self.contacts_view_open
-                        && self.thread_filter == ThreadFilter::All;
+                        && matches!(self.thread_filter, ThreadFilter::All | ThreadFilter::Other);
                     let (nav1_rect, nav1_resp) =
                         ui.allocate_exact_size(Vec2::new(42.0, 42.0), Sense::click());
                     if is_msg_nav {
@@ -1074,34 +1074,108 @@ impl ZaloGuiApp {
                             ui.add_space(10.0);
 
                             ui.horizontal(|ui| {
+                                let split_enabled = self.settings.split_priority_inbox;
+                                let avail_tab_w = ui.available_width();
+                                let compact_tabs = split_enabled && avail_tab_w < 275.0;
+                                let ultra_compact_tabs = split_enabled && avail_tab_w < 225.0;
+                                let tab_font_size = if ultra_compact_tabs {
+                                    11.5
+                                } else if compact_tabs {
+                                    12.0
+                                } else {
+                                    12.5
+                                };
                                 ui.spacing_mut().item_spacing = Vec2::new(
-                                    if ui.available_width() < 280.0 { 10.0 } else { 14.0 },
+                                    if ultra_compact_tabs {
+                                        5.0
+                                    } else if compact_tabs {
+                                        7.0
+                                    } else if split_enabled {
+                                        if avail_tab_w < 320.0 { 8.0 } else { 12.0 }
+                                    } else if avail_tab_w < 280.0 {
+                                        10.0
+                                    } else {
+                                        14.0
+                                    },
                                     4.0,
                                 );
-                                let group_tab_cnt =
-                                    self.threads.iter().filter(|t| t.is_group).count();
-                                let group_tab_label = if group_tab_cnt > 0 {
+                                let group_tab_cnt = self
+                                    .threads
+                                    .iter()
+                                    .filter(|t| {
+                                        t.is_group
+                                            && (!split_enabled
+                                                || (!self.is_thread_hidden(
+                                                    &t.id,
+                                                    t.presentation.hidden,
+                                                ) && !self.is_thread_archived(&t.id, t.is_group)))
+                                    })
+                                    .count();
+                                let group_tab_label = if group_tab_cnt > 0 && !compact_tabs {
                                     format!("Nhóm ({group_tab_cnt})")
                                 } else {
                                     "Nhóm".to_string()
                                 };
-                                for (filter, label) in [
-                                    (ThreadFilter::All, "Tất cả".to_string()),
-                                    (ThreadFilter::Direct, "Cá nhân".to_string()),
-                                    (ThreadFilter::Groups, group_tab_label),
-                                ] {
+                                let other_unread_cnt = if split_enabled {
+                                    crate::chat::count_other_inbox_unread(
+                                        &self.threads,
+                                        &self.unread_counts,
+                                        &self.archived_state.archived_threads,
+                                        |t| self.is_thread_hidden(&t.id, t.presentation.hidden),
+                                    )
+                                } else {
+                                    0
+                                };
+                                let tab_defs: Vec<(ThreadFilter, String, usize)> = if split_enabled
+                                {
+                                    vec![
+                                        (ThreadFilter::All, "Ưu tiên".to_string(), 0),
+                                        (ThreadFilter::Other, "Khác".to_string(), other_unread_cnt),
+                                        (ThreadFilter::Direct, "Cá nhân".to_string(), 0),
+                                        (ThreadFilter::Groups, group_tab_label, 0),
+                                    ]
+                                } else {
+                                    vec![
+                                        (ThreadFilter::All, "Tất cả".to_string(), 0),
+                                        (ThreadFilter::Direct, "Cá nhân".to_string(), 0),
+                                        (ThreadFilter::Groups, group_tab_label, 0),
+                                    ]
+                                };
+                                for (filter, label, badge_unread) in tab_defs {
                                     let active = self.thread_filter == filter;
                                     let text_w = ui.fonts(|f| {
                                         f.layout_no_wrap(
                                             label.clone(),
-                                            FontId::proportional(12.5),
+                                            FontId::proportional(tab_font_size),
                                             pal.text_primary,
                                         )
                                         .size()
                                         .x
                                     });
+                                    let badge_info = if badge_unread > 0 {
+                                        let badge_txt = if badge_unread > 99 {
+                                            "99+".to_string()
+                                        } else {
+                                            badge_unread.to_string()
+                                        };
+                                        let bw = if badge_txt.len() >= 3 {
+                                            24.0
+                                        } else if badge_txt.len() == 2 {
+                                            19.0
+                                        } else {
+                                            15.0
+                                        };
+                                        Some((badge_txt, bw))
+                                    } else {
+                                        None
+                                    };
+                                    let total_w = text_w
+                                        + badge_info
+                                            .as_ref()
+                                            .map_or(0.0, |(_, bw)| *bw + 4.0)
+                                        + 4.0;
                                     let (tab_rect, tab_resp) = ui.allocate_exact_size(
-                                        Vec2::new(text_w + 4.0, 26.0),
+                                        Vec2::new(total_w, 26.0),
                                         Sense::click(),
                                     );
                                     let fg = if active {
@@ -1111,13 +1185,42 @@ impl ZaloGuiApp {
                                     } else {
                                         pal.text_secondary
                                     };
-                                    ui.painter().text(
-                                        Pos2::new(tab_rect.center().x, tab_rect.top() + 8.0),
-                                        egui::Align2::CENTER_CENTER,
-                                        &label,
-                                        FontId::proportional(12.5),
-                                        fg,
-                                    );
+                                    if let Some((badge_txt, bw)) = badge_info {
+                                        ui.painter().text(
+                                            Pos2::new(tab_rect.left() + 2.0, tab_rect.top() + 8.0),
+                                            egui::Align2::LEFT_CENTER,
+                                            &label,
+                                            FontId::proportional(tab_font_size),
+                                            fg,
+                                        );
+                                        let badge_rect = Rect::from_center_size(
+                                            Pos2::new(
+                                                tab_rect.left() + 2.0 + text_w + 4.0 + bw * 0.5,
+                                                tab_rect.top() + 8.0,
+                                            ),
+                                            Vec2::new(bw, 14.0),
+                                        );
+                                        ui.painter().rect_filled(
+                                            badge_rect,
+                                            Rounding::same(7.0),
+                                            pal.danger,
+                                        );
+                                        ui.painter().text(
+                                            badge_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            badge_txt,
+                                            FontId::proportional(9.5),
+                                            Color32::WHITE,
+                                        );
+                                    } else {
+                                        ui.painter().text(
+                                            Pos2::new(tab_rect.center().x, tab_rect.top() + 8.0),
+                                            egui::Align2::CENTER_CENTER,
+                                            &label,
+                                            FontId::proportional(tab_font_size),
+                                            fg,
+                                        );
+                                    }
                                     if active {
                                         let line_y = tab_rect.bottom() - 1.0;
                                         ui.painter().line_segment(
@@ -1136,7 +1239,17 @@ impl ZaloGuiApp {
                                                 .threads
                                                 .iter()
                                                 .enumerate()
-                                                .find(|(_, t)| t.is_group)
+                                                .find(|(_, t)| {
+                                                    t.is_group
+                                                        && !self.is_thread_hidden(
+                                                            &t.id,
+                                                            t.presentation.hidden,
+                                                        )
+                                                        && (!split_enabled
+                                                            || !self.is_thread_archived(
+                                                                &t.id, t.is_group,
+                                                            ))
+                                                })
                                             {
                                                 let gid = gthread.id.clone();
                                                 let cur_len = gthread.messages.len();
@@ -1366,6 +1479,10 @@ impl ZaloGuiApp {
                     self.settings.hidden_threads.len().hash(&mut h);
                     self.unlocked_hidden_threads.len().hash(&mut h);
                     self.settings.has_hidden_chat_pin().hash(&mut h);
+                    self.settings.split_priority_inbox.hash(&mut h);
+                    self.archived_state.archived_threads.len().hash(&mut h);
+                    self.archived_state.version.hash(&mut h);
+                    self.archived_ui_rev.hash(&mut h);
                     h.finish()
                 };
                 let pin_query_matched = self.check_search_query_matches_hidden_pin(&query);
@@ -1411,11 +1528,15 @@ impl ZaloGuiApp {
                             if query.is_empty() && thread_hidden {
                                 return false;
                             }
-                            let pass_filter = match self.thread_filter {
-                                ThreadFilter::All => true,
-                                ThreadFilter::Direct => !t.is_group,
-                                ThreadFilter::Groups => t.is_group,
-                            };
+                            let is_archived = self.is_thread_archived(&t.id, t.is_group);
+                            let pass_filter = crate::chat::thread_matches_inbox_filter(
+                                self.thread_filter.to_inbox_filter(),
+                                self.settings.split_priority_inbox,
+                                query.is_empty(),
+                                t.is_group,
+                                is_archived,
+                                thread_hidden,
+                            );
                             // Chat Folders (WaveA3): folder active lọc thêm theo rule.
                             let pass_folder = self.thread_passes_active_folder(t);
                             let not_hidden = !thread_hidden || !query.is_empty();
@@ -1426,7 +1547,10 @@ impl ZaloGuiApp {
                                 || t.name.contains("Cloud của tôi")
                                 || self.settings.show_all_contacts
                                 || !query.is_empty()
-                                || *idx == self.selected_thread_index;
+                                || *idx == self.selected_thread_index
+                                || (self.settings.split_priority_inbox
+                                    && self.thread_filter == ThreadFilter::Other
+                                    && is_archived);
 
                             pass_filter
                                 && pass_folder
@@ -1555,6 +1679,7 @@ impl ZaloGuiApp {
                 #[derive(Clone)]
                 enum ThreadCtxAction {
                     TogglePin(String, bool, bool),
+                    ToggleArchive(String, bool, bool),
                     SetLabel(String, Option<String>),
                     ToggleUnread(String, bool, bool),
                     SetMute(String, bool, Option<i64>, String),
@@ -1594,6 +1719,7 @@ impl ZaloGuiApp {
                             );
                             let is_hidden = self.settings.hidden_threads.contains(&t.id)
                                 || t.presentation.hidden;
+                            let is_archived_now = self.is_thread_archived(&t.id, t.is_group);
                             let cur_label = self.settings.thread_labels.get(&t.id).cloned();
                             let row_height = if sidebar_is_rail { 50.0 } else { 58.0 };
                             let (alloc_rect, row_resp) = ui.allocate_exact_size(
@@ -2040,6 +2166,30 @@ impl ZaloGuiApp {
                                     ui.close_menu();
                                 }
 
+                                if self.settings.split_priority_inbox && !is_hidden {
+                                    let archive_label = if is_archived_now {
+                                        "Chuyển sang mục Ưu tiên"
+                                    } else {
+                                        "Chuyển sang mục Khác"
+                                    };
+                                    if context_menu_item(
+                                        ui,
+                                        Some(lucide::FOLDER_OPEN),
+                                        archive_label,
+                                        pal,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        pending_ctx_action = Some(ThreadCtxAction::ToggleArchive(
+                                            tid_cl.clone(),
+                                            tgroup_cl,
+                                            !is_archived_now,
+                                        ));
+                                        ui.close_menu();
+                                    }
+                                }
+
                                 context_menu_divider(ui, pal);
 
                                 ui.menu_button(
@@ -2388,6 +2538,21 @@ impl ZaloGuiApp {
                             }
                         }
 
+                        if query.is_empty()
+                            && filtered_indices.is_empty()
+                            && self.settings.split_priority_inbox
+                            && self.thread_filter == ThreadFilter::Other
+                        {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(32.0);
+                                ui.label(
+                                    RichText::new("Chưa có hội thoại nào trong mục Khác.")
+                                        .size(12.5)
+                                        .color(pal.text_muted),
+                                );
+                            });
+                        }
+
                         if !query.is_empty() && filtered_indices.is_empty() && msg_hits.is_empty() {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(32.0);
@@ -2527,6 +2692,27 @@ impl ZaloGuiApp {
                                     thread_id: tid,
                                     is_group,
                                     pin,
+                                });
+                            }
+                        }
+                        ThreadCtxAction::ToggleArchive(tid, is_group, archive) => {
+                            let (previous_archived, op_seq) =
+                                self.begin_archived_thread_toggle(&tid, is_group, archive);
+                            if archive {
+                                self.show_toast("Đã chuyển sang mục Khác");
+                            } else {
+                                self.show_toast("Đã chuyển sang mục Ưu tiên");
+                            }
+                            if let Some(tx) = WORKER_TX.get() {
+                                let _ = tx.send(WorkerCmd::UpdateArchivedThread {
+                                    uin: self.user_uin.clone(),
+                                    activation_gen: crate::account_manager::account_epoch(),
+                                    thread_id: tid,
+                                    is_group,
+                                    archive,
+                                    previous_archived,
+                                    version: self.archived_state.version,
+                                    op_seq,
                                 });
                             }
                         }
@@ -9783,6 +9969,8 @@ impl ZaloGuiApp {
                 }
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::LeaveGroup {
+                        uin: self.user_uin.clone(),
+                        activation_gen: crate::account_manager::account_epoch(),
                         group_id: del_tid.clone(),
                         silent,
                     });

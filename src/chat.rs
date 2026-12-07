@@ -12827,6 +12827,1058 @@ pub async fn leave_group(s: &Session, grid: &str, silent: bool) -> Result<Value>
     Ok(resp)
 }
 
+/// Entry in Zalo's archived chat list (`/api/archivedchat/list` and `/api/archivedchat/update`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ArchivedChatItem {
+    /// Raw Zalo peer or group ID without `g` / `group_` prefix.
+    pub id: String,
+    /// `0` for 1-1 direct chat, `1` for group chat.
+    #[serde(rename = "type")]
+    pub item_type: u8,
+}
+
+impl ArchivedChatItem {
+    /// Convert this server entry into the canonical local thread ID (`g<id>` for groups, `<id>` for 1-1).
+    pub fn to_canonical_thread_id(&self) -> String {
+        canonical_archived_thread_id(&self.id, self.item_type == 1)
+    }
+}
+
+/// Snapshot returned by `GET /api/archivedchat/list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchivedChatListSnapshot {
+    /// `Some(items)` when the server included an `items` array; `None` when omitted (unchanged version).
+    pub items: Option<Vec<ArchivedChatItem>>,
+    pub version: i64,
+}
+
+/// Result returned by `POST /api/archivedchat/update`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchivedChatUpdateResult {
+    pub version: i64,
+    /// True when the server set either `needSync` or `needResync`.
+    pub need_sync: bool,
+}
+
+/// Real-time `act_type == "archived_chat"` control payload from WebSocket or `lp_control`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivedChatControlEvent {
+    pub version: i64,
+    pub items: Vec<ArchivedChatItem>,
+}
+
+/// Real-time `act_type == "my_settings"` control payload updating `archived_chat_status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchivedChatStatusEvent {
+    pub enabled: bool,
+}
+
+/// Sidebar inbox filter tab mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InboxTabFilter {
+    /// "Ưu tiên" when priority split is enabled, or "Tất cả" when disabled.
+    AllOrPriority,
+    /// "Khác" (archived conversations) when priority split is enabled.
+    Other,
+    /// "Cá nhân" (non-archived direct chats when split is enabled).
+    Direct,
+    /// "Nhóm" (non-archived group chats when split is enabled).
+    Groups,
+}
+
+/// Strip a single group prefix (`group_`, `g_`, `G_`, `g`, `G`) from a thread ID for Zalo API payloads.
+pub fn raw_archived_item_id(thread_id: &str) -> String {
+    let trimmed = thread_id.trim();
+    let stripped = trimmed
+        .strip_prefix("group_")
+        .or_else(|| trimmed.strip_prefix("g_"))
+        .or_else(|| trimmed.strip_prefix("G_"))
+        .or_else(|| trimmed.strip_prefix('g'))
+        .or_else(|| trimmed.strip_prefix('G'))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty() || stripped == "0" {
+        String::new()
+    } else {
+        stripped.to_string()
+    }
+}
+
+/// Canonicalize a thread ID for archived-chat membership (`g<id>` for groups, `<id>` for 1-1 chats).
+pub fn canonical_archived_thread_id(raw_id: &str, is_group: bool) -> String {
+    let clean = raw_archived_item_id(raw_id);
+    if clean.is_empty() {
+        return String::new();
+    }
+    if is_group {
+        format!("g{clean}")
+    } else {
+        clean
+    }
+}
+
+/// Return whether `(thread_id, is_group)` is present in a canonical archived-thread set.
+pub fn is_thread_archived_in_set(
+    thread_id: &str,
+    is_group: bool,
+    archived_ids: &std::collections::HashSet<String>,
+) -> bool {
+    let canonical = canonical_archived_thread_id(thread_id, is_group);
+    !canonical.is_empty() && archived_ids.contains(&canonical)
+}
+
+/// Return whether a thread belongs in the active sidebar tab under priority-inbox rules.
+///
+/// Hidden threads are never shown in [`InboxTabFilter::Other`]. Searching (`!query_is_empty`)
+/// still matches archived threads across tabs.
+pub fn thread_matches_inbox_filter(
+    tab: InboxTabFilter,
+    split_priority_inbox: bool,
+    query_is_empty: bool,
+    is_group: bool,
+    is_archived: bool,
+    is_hidden: bool,
+) -> bool {
+    if !split_priority_inbox {
+        return match tab {
+            InboxTabFilter::AllOrPriority | InboxTabFilter::Other => true,
+            InboxTabFilter::Direct => !is_group,
+            InboxTabFilter::Groups => is_group,
+        };
+    }
+    if tab == InboxTabFilter::Other && is_hidden {
+        return false;
+    }
+    if !query_is_empty {
+        return match tab {
+            InboxTabFilter::AllOrPriority | InboxTabFilter::Other => true,
+            InboxTabFilter::Direct => !is_group,
+            InboxTabFilter::Groups => is_group,
+        };
+    }
+    match tab {
+        InboxTabFilter::AllOrPriority => !is_archived,
+        InboxTabFilter::Other => is_archived && !is_hidden,
+        InboxTabFilter::Direct => !is_group && !is_archived,
+        InboxTabFilter::Groups => is_group && !is_archived,
+    }
+}
+
+/// Sum unread message counts across non-hidden archived threads for the "Khác" tab indicator.
+pub fn count_other_inbox_unread<F>(
+    threads: &[Thread],
+    unread_counts: &std::collections::HashMap<String, usize>,
+    archived_ids: &std::collections::HashSet<String>,
+    mut is_hidden: F,
+) -> usize
+where
+    F: FnMut(&Thread) -> bool,
+{
+    threads
+        .iter()
+        .filter(|t| !is_hidden(t) && is_thread_archived_in_set(&t.id, t.is_group, archived_ids))
+        .map(|t| unread_counts.get(&t.id).copied().unwrap_or(0))
+        .sum()
+}
+
+fn parse_json_i64(v: Option<&Value>) -> Option<i64> {
+    match v? {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok())),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_json_bool(v: Option<&Value>) -> Option<bool> {
+    match v? {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => n
+            .as_i64()
+            .map(|x| x != 0)
+            .or_else(|| n.as_u64().map(|x| x != 0)),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_json_id_str(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Return whether an archived-chat list snapshot is fresh enough to replace local state.
+///
+/// Rejects snapshots with an older version than `current_version` so slow background refreshes
+/// cannot roll back newer local or server-confirmed mutations.
+pub fn should_apply_archived_list_snapshot(current_version: i64, incoming_version: i64) -> bool {
+    current_version <= 0 || incoming_version >= current_version
+}
+
+fn parse_json_object_or_str(v: &Value) -> Option<std::borrow::Cow<'_, Value>> {
+    match v {
+        Value::Object(_) => Some(std::borrow::Cow::Borrowed(v)),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{') {
+                serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .filter(Value::is_object)
+                    .map(std::borrow::Cow::Owned)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn check_error_code_on_obj(obj: &serde_json::Map<String, Value>, default_msg: &str) -> Result<()> {
+    if let Some(code) = parse_json_i64(obj.get("error_code")) {
+        if code != 0 {
+            let msg = obj
+                .get("error_message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(default_msg);
+            anyhow::bail!("{msg} (mã {code})");
+        }
+    }
+    Ok(())
+}
+
+fn check_nested_error_code(resp: &Value, default_msg: &str) -> Result<()> {
+    let Some(obj) = resp.as_object() else {
+        anyhow::bail!("{default_msg} (phản hồi không hợp lệ)");
+    };
+    check_error_code_on_obj(obj, default_msg)?;
+    if let Some(data_val) = obj.get("data").and_then(parse_json_object_or_str) {
+        if let Some(data_obj) = data_val.as_object() {
+            check_error_code_on_obj(data_obj, default_msg)?;
+        }
+        if let Some(inner_val) = data_val.get("data").and_then(parse_json_object_or_str) {
+            if let Some(inner_obj) = inner_val.as_object() {
+                check_error_code_on_obj(inner_obj, default_msg)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unwrap_response_payload(resp: &Value) -> std::borrow::Cow<'_, Value> {
+    if let Some(data_val) = resp.get("data").and_then(parse_json_object_or_str) {
+        if let Some(inner_val) = data_val.get("data").and_then(parse_json_object_or_str) {
+            return std::borrow::Cow::Owned(inner_val.into_owned());
+        }
+        return data_val;
+    }
+    std::borrow::Cow::Borrowed(resp)
+}
+
+fn parse_archived_items_array(arr: &[Value]) -> Vec<ArchivedChatItem> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in arr {
+        let Some(raw) = parse_json_id_str(entry.get("id")) else {
+            continue;
+        };
+        let clean = raw_archived_item_id(&raw);
+        if clean.is_empty() {
+            continue;
+        }
+        let item_type = match parse_json_i64(entry.get("type")).unwrap_or(0) {
+            1 => 1,
+            _ => 0,
+        };
+        if seen.insert((clean.clone(), item_type)) {
+            out.push(ArchivedChatItem {
+                id: clean,
+                item_type,
+            });
+        }
+    }
+    out
+}
+
+/// Build the inner JSON params for `GET /api/archivedchat/list` (`commandId 12076`).
+pub fn build_archived_chat_list_params(version: i64, imei: &str) -> Value {
+    json!({
+        "version": version,
+        "imei": imei,
+    })
+}
+
+/// Build the inner JSON params for `POST /api/archivedchat/update` (`commandId 12077`).
+///
+/// `actionType = 0` moves a conversation to "Khác" (archive); `actionType = 1` moves it back
+/// to "Ưu tiên" (unarchive).
+///
+/// # Errors
+/// Returns an error when `thread_id` normalizes to an empty or zero identifier.
+pub fn build_archived_chat_update_params(
+    thread_id: &str,
+    is_group: bool,
+    archive: bool,
+    version: i64,
+    imei: &str,
+) -> Result<Value> {
+    let raw_id = raw_archived_item_id(thread_id);
+    if raw_id.is_empty() {
+        anyhow::bail!("ID hội thoại không hợp lệ");
+    }
+    Ok(json!({
+        "ids": [{
+            "id": raw_id,
+            "type": if is_group { 1 } else { 0 },
+        }],
+        "version": version,
+        "actionType": if archive { 0 } else { 1 },
+        "imei": imei,
+    }))
+}
+
+/// Build the inner JSON params for `GET /api/setting/update` (`commandId 12033`).
+pub fn build_archived_chat_status_update_params(enabled: bool) -> Value {
+    json!({
+        "archivedChatStatus": if enabled { 1 } else { 0 },
+    })
+}
+
+/// Parse a decrypted `GET /api/archivedchat/list` response envelope.
+///
+/// # Errors
+/// Returns an error when the server reports a non-zero `error_code`.
+pub fn parse_archived_chat_list(resp: &Value) -> Result<ArchivedChatListSnapshot> {
+    check_nested_error_code(resp, "Không thể tải danh sách mục Khác")?;
+    let node = unwrap_response_payload(resp);
+    let version = parse_json_i64(node.get("version")).unwrap_or(0);
+    let items = node
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|arr| parse_archived_items_array(arr));
+    Ok(ArchivedChatListSnapshot { items, version })
+}
+
+/// Parse a decrypted `POST /api/archivedchat/update` response envelope.
+///
+/// Handles both `needSync` and `needResync` resync flags.
+///
+/// # Errors
+/// Returns an error when the server reports a non-zero `error_code`.
+pub fn parse_archived_chat_update(resp: &Value) -> Result<ArchivedChatUpdateResult> {
+    check_nested_error_code(resp, "Không thể cập nhật mục Ưu tiên/Khác")?;
+    let node = unwrap_response_payload(resp);
+    let version = parse_json_i64(node.get("version")).unwrap_or(0);
+    let need_sync = parse_json_bool(node.get("needSync")).unwrap_or(false)
+        || parse_json_bool(node.get("needResync")).unwrap_or(false);
+    Ok(ArchivedChatUpdateResult { version, need_sync })
+}
+
+fn find_archived_status_in_node(node: &Value) -> Option<bool> {
+    let candidates = [
+        node.get("setting"),
+        node.get("privacy_settings"),
+        Some(node),
+    ];
+    for obj in candidates.into_iter().flatten() {
+        if let Some(val) = obj
+            .get("archived_chat_status")
+            .or_else(|| obj.get("archivedChatStatus"))
+        {
+            if let Some(enabled) = parse_json_bool(Some(val)) {
+                return Some(enabled);
+            }
+        }
+    }
+    None
+}
+
+/// Parse `archived_chat_status` (`0` or `1`) from a decrypted `GET /api/setting/me` response.
+///
+/// Returns `Ok(None)` when the field is absent from the response.
+///
+/// # Errors
+/// Returns an error when the server reports a non-zero `error_code`.
+pub fn parse_archived_chat_status_setting(resp: &Value) -> Result<Option<bool>> {
+    check_nested_error_code(resp, "Không thể tải cài đặt tài khoản")?;
+    let payload = unwrap_response_payload(resp);
+    if let Some(enabled) = find_archived_status_in_node(payload.as_ref()) {
+        return Ok(Some(enabled));
+    }
+    if let Some(data_val) = resp.get("data").and_then(parse_json_object_or_str) {
+        if let Some(enabled) = find_archived_status_in_node(data_val.as_ref()) {
+            return Ok(Some(enabled));
+        }
+    }
+    Ok(find_archived_status_in_node(resp))
+}
+
+fn collect_control_items(data_node: &Value) -> Vec<&Value> {
+    let mut candidates = Vec::new();
+    if let Some(arr) = data_node.get("controls").and_then(Value::as_array) {
+        candidates.extend(arr.iter());
+    } else if let Some(arr) = data_node.as_array() {
+        for item in arr {
+            if let Some(sub) = item.get("controls").and_then(Value::as_array) {
+                candidates.extend(sub.iter());
+            } else {
+                candidates.push(item);
+            }
+        }
+    } else {
+        candidates.push(data_node);
+    }
+    candidates
+}
+
+fn unwrap_control_content(item: &Value) -> Option<std::borrow::Cow<'_, Value>> {
+    match item.get("content") {
+        Some(raw) => parse_json_object_or_str(raw),
+        None => parse_json_object_or_str(item),
+    }
+}
+
+/// Extract `act_type == "archived_chat"` (`act == "update"`) control events from WebSocket
+/// (`cmd 601`/`602`/`603`) or `lp_control` payloads.
+pub fn extract_archived_chat_controls(data_node: &Value) -> Vec<ArchivedChatControlEvent> {
+    let mut out = Vec::new();
+    for item in collect_control_items(data_node) {
+        let Some(c) = unwrap_control_content(item) else {
+            continue;
+        };
+        if c.get("act_type").and_then(Value::as_str) != Some("archived_chat") {
+            continue;
+        }
+        if c.get("act").and_then(Value::as_str) != Some("update") {
+            continue;
+        }
+        let d = match c.get("data") {
+            Some(raw) => {
+                let Some(parsed) = parse_json_object_or_str(raw) else {
+                    continue;
+                };
+                parsed
+            }
+            None => std::borrow::Cow::Borrowed(c.as_ref()),
+        };
+        let version = parse_json_i64(d.get("version")).unwrap_or(0);
+        let items = d
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| parse_archived_items_array(arr))
+            .unwrap_or_default();
+        out.push(ArchivedChatControlEvent { version, items });
+    }
+    out
+}
+
+/// Extract `archived_chat_status` updates from `act_type == "my_settings"` (`act == "update"`)
+/// control events received over WebSocket or `lp_control`.
+pub fn extract_archived_chat_status_controls(data_node: &Value) -> Vec<ArchivedChatStatusEvent> {
+    let mut out = Vec::new();
+    for item in collect_control_items(data_node) {
+        let Some(c) = unwrap_control_content(item) else {
+            continue;
+        };
+        if c.get("act_type").and_then(Value::as_str) != Some("my_settings") {
+            continue;
+        }
+        if c.get("act").and_then(Value::as_str) != Some("update") {
+            continue;
+        }
+        let d = match c.get("data") {
+            Some(raw) => {
+                let Some(parsed) = parse_json_object_or_str(raw) else {
+                    continue;
+                };
+                parsed
+            }
+            None => std::borrow::Cow::Borrowed(c.as_ref()),
+        };
+        if let Some(enabled) = find_archived_status_in_node(d.as_ref()) {
+            out.push(ArchivedChatStatusEvent { enabled });
+        }
+    }
+    out
+}
+
+/// Fetch the archived conversation list via `GET {label}/api/archivedchat/list` (`commandId 12076`).
+///
+/// Pass `version = 0` to force a full snapshot from the server.
+///
+/// # Errors
+/// Returns an error when not signed in, parameter encryption fails, the HTTP call fails,
+/// or Zalo responds with a non-zero `error_code`.
+pub async fn get_archived_chat_list(
+    s: &Session,
+    version: i64,
+) -> Result<ArchivedChatListSnapshot> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let body = build_archived_chat_list_params(version, &s.imei);
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/archivedchat/list?{}&params={params}", s.common_params());
+    let resp = s.get_endpoint("label", &path).await?;
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    parse_archived_chat_list(&dec)
+}
+
+/// Move a conversation between "Ưu tiên" and "Khác" via `POST {label}/api/archivedchat/update` (`commandId 12077`).
+///
+/// # Errors
+/// Returns an error when not signed in, `thread_id` is invalid, parameter encryption fails,
+/// the HTTP call fails, or Zalo responds with a non-zero `error_code`.
+pub async fn update_archived_chat_list(
+    s: &Session,
+    thread_id: &str,
+    is_group: bool,
+    archive: bool,
+    version: i64,
+) -> Result<ArchivedChatUpdateResult> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let body = build_archived_chat_update_params(thread_id, is_group, archive, version, &s.imei)?;
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/archivedchat/update?{}", s.common_params());
+    let resp = s
+        .post_endpoint_form("label", &path, format!("params={params}"))
+        .await?;
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    parse_archived_chat_update(&dec)
+}
+
+/// Fetch account privacy/inbox settings via `GET {wpa_chat}/api/setting/me` (`commandId 12113`).
+///
+/// # Errors
+/// Returns an error when not signed in or the HTTP call fails.
+pub async fn get_user_settings(s: &Session) -> Result<Value> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let path = format!("/api/setting/me?{}", s.common_params());
+    let resp = s.get_endpoint("wpa_chat", &path).await?;
+    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+}
+
+/// Fetch the server's `archived_chat_status` setting via `GET {wpa_chat}/api/setting/me`.
+///
+/// # Errors
+/// Returns an error when not signed in, the HTTP call fails, or Zalo returns a non-zero `error_code`.
+pub async fn get_archived_chat_status(s: &Session) -> Result<Option<bool>> {
+    let dec = get_user_settings(s).await?;
+    parse_archived_chat_status_setting(&dec)
+}
+
+/// Validate a decrypted `GET /api/setting/update` response envelope for `archivedChatStatus`.
+///
+/// # Errors
+/// Returns an error when the decrypted response is not a JSON object or reports a non-zero `error_code`.
+pub fn parse_archived_chat_status_update(resp: &Value) -> Result<()> {
+    check_nested_error_code(resp, "Không thể cập nhật cài đặt mục Ưu tiên/Khác")
+}
+
+/// Update `archivedChatStatus` (`0` or `1`) via `GET {wpa_chat}/api/setting/update` (`commandId 12033`).
+///
+/// # Errors
+/// Returns an error when not signed in, parameter encryption fails, the HTTP call fails,
+/// or Zalo responds with a non-object payload or non-zero `error_code`.
+pub async fn update_archived_chat_status(s: &Session, enabled: bool) -> Result<()> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let body = build_archived_chat_status_update_params(enabled);
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/setting/update?{}&params={params}", s.common_params());
+    let resp = s.get_endpoint("wpa_chat", &path).await?;
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    parse_archived_chat_status_update(&dec)
+}
+
+/// Return whether an account-scoped command or event matches the currently active account and activation generation.
+pub fn matches_account_activation(
+    event_uin: &str,
+    event_gen: u64,
+    active_uin: &str,
+    active_gen: u64,
+) -> bool {
+    !event_uin.is_empty()
+        && !active_uin.is_empty()
+        && event_uin == active_uin
+        && event_gen == active_gen
+}
+
+/// Resolve the effective `split_priority_inbox` preference for `uin` from per-account storage.
+///
+/// Accounts with no stored entry default to `false` instead of inheriting another account's global value.
+pub fn resolve_split_priority_inbox_for_uin(
+    uin: Option<&str>,
+    by_uin: &std::collections::HashMap<String, bool>,
+) -> bool {
+    uin.filter(|u| !u.is_empty())
+        .and_then(|u| by_uin.get(u).copied())
+        .unwrap_or(false)
+}
+
+/// Return whether a background archived-status read captured at `start_epoch` is still fresh.
+pub fn is_archived_status_epoch_current(start_epoch: u64, current_epoch: u64) -> bool {
+    start_epoch == current_epoch
+}
+
+/// Drain `rx` sequentially so queued mutations execute strictly in FIFO submission order.
+pub async fn process_fifo_channel<T, F, Fut>(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<T>,
+    mut handler: F,
+) where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    while let Some(item) = rx.recv().await {
+        handler(item).await;
+    }
+}
+
+/// Effect returned when reconciling a `split_priority_inbox` server update or sync event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitPriorityUpdateEffect {
+    NoUiChange,
+    Apply(bool),
+}
+
+/// Tracks optimistic `split_priority_inbox` toggles separately from the last server-confirmed value.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SplitPriorityOptimisticState {
+    op_seq: u64,
+    confirmed_seq: u64,
+    confirmed_baseline: Option<bool>,
+}
+
+impl SplitPriorityOptimisticState {
+    pub fn has_in_flight(&self) -> bool {
+        self.confirmed_baseline.is_some()
+    }
+
+    /// Record a new optimistic toggle from `previous`, returning `(rollback_target, op_seq)`.
+    pub fn begin_toggle(&mut self, previous: bool) -> (bool, u64) {
+        let rollback_target = *self.confirmed_baseline.get_or_insert(previous);
+        self.op_seq = self.op_seq.wrapping_add(1);
+        (rollback_target, self.op_seq)
+    }
+
+    /// Reconcile a write completion while advancing confirmed state on earlier successes.
+    pub fn on_update_result(
+        &mut self,
+        op_seq: u64,
+        enabled: bool,
+        previous: bool,
+        is_ok: bool,
+    ) -> SplitPriorityUpdateEffect {
+        if !is_ok {
+            if self.op_seq == op_seq {
+                let rollback = self.confirmed_baseline.take().unwrap_or(previous);
+                self.confirmed_seq = op_seq;
+                return SplitPriorityUpdateEffect::Apply(rollback);
+            }
+            return SplitPriorityUpdateEffect::NoUiChange;
+        }
+        if op_seq > self.confirmed_seq {
+            self.confirmed_seq = op_seq;
+            if self.op_seq == op_seq {
+                self.confirmed_baseline = None;
+                return SplitPriorityUpdateEffect::Apply(enabled);
+            }
+            if self.confirmed_baseline.is_some() {
+                self.confirmed_baseline = Some(enabled);
+            }
+        }
+        SplitPriorityUpdateEffect::NoUiChange
+    }
+
+    /// Reconcile an authoritative server status sync without overwriting a pending toggle.
+    pub fn on_synced(&mut self, enabled: bool) -> SplitPriorityUpdateEffect {
+        if self.confirmed_baseline.is_some() {
+            self.confirmed_baseline = Some(enabled);
+            SplitPriorityUpdateEffect::NoUiChange
+        } else {
+            SplitPriorityUpdateEffect::Apply(enabled)
+        }
+    }
+
+    /// Clear pending optimistic state across account switches or sign-out.
+    pub fn reset(&mut self) {
+        self.op_seq = self.op_seq.wrapping_add(1);
+        self.confirmed_seq = self.op_seq;
+        self.confirmed_baseline = None;
+    }
+}
+
+/// Tracks local archived ("Khác") thread membership, server version, and per-thread
+/// confirmed rollback baselines for optimistic move reconciliation.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ArchivedMembershipState {
+    pub archived_threads: std::collections::HashSet<String>,
+    pub version: i64,
+    op_seq: std::collections::HashMap<String, u64>,
+    confirmed_seq: std::collections::HashMap<String, u64>,
+    rollback_baseline: std::collections::HashMap<String, bool>,
+}
+
+impl ArchivedMembershipState {
+    pub fn is_archived(&self, tid: &str, is_group: bool) -> bool {
+        is_thread_archived_in_set(tid, is_group, &self.archived_threads)
+    }
+
+    /// Update local membership directly and return `true` when `tid` normalized to a valid key.
+    pub fn set_local(&mut self, tid: &str, is_group: bool, archive: bool) -> bool {
+        let canonical = canonical_archived_thread_id(tid, is_group);
+        if canonical.is_empty() {
+            return false;
+        }
+        if archive {
+            self.archived_threads.insert(canonical);
+        } else {
+            self.archived_threads.remove(&canonical);
+        }
+        true
+    }
+
+    /// Begin an optimistic move for `tid`, returning `(rollback_target, op_seq)`.
+    pub fn begin_toggle(&mut self, tid: &str, is_group: bool, archive: bool) -> (bool, u64) {
+        let canonical = canonical_archived_thread_id(tid, is_group);
+        let current = self.is_archived(tid, is_group);
+        let rollback_target = if canonical.is_empty() {
+            current
+        } else {
+            *self
+                .rollback_baseline
+                .entry(canonical.clone())
+                .or_insert(current)
+        };
+        let next = self
+            .op_seq
+            .get(&canonical)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        if !canonical.is_empty() {
+            self.op_seq.insert(canonical, next);
+        }
+        self.set_local(tid, is_group, archive);
+        (rollback_target, next)
+    }
+
+    /// Apply a fresh snapshot while keeping pending UI choices and advancing their confirmed baselines.
+    pub fn apply_snapshot_preserving_in_flight(
+        &mut self,
+        items: Vec<ArchivedChatItem>,
+        snapshot_version: i64,
+    ) -> bool {
+        if !should_apply_archived_list_snapshot(self.version, snapshot_version) {
+            return false;
+        }
+        let in_flight_ui: Vec<(String, bool)> = self
+            .rollback_baseline
+            .keys()
+            .map(|k| (k.clone(), self.archived_threads.contains(k)))
+            .collect();
+        let server_set: std::collections::HashSet<String> = items
+            .into_iter()
+            .map(|it| it.to_canonical_thread_id())
+            .filter(|id| !id.is_empty())
+            .collect();
+        for (k, baseline) in &mut self.rollback_baseline {
+            *baseline = server_set.contains(k);
+        }
+        self.archived_threads = server_set;
+        for (k, want_archived) in in_flight_ui {
+            if want_archived {
+                self.archived_threads.insert(k);
+            } else {
+                self.archived_threads.remove(&k);
+            }
+        }
+        self.version = self.version.max(snapshot_version.max(0));
+        true
+    }
+
+    /// Apply an `ArchivedChatListSynced` event (`items: None` only advances `version`).
+    pub fn apply_synced_list(
+        &mut self,
+        items: Option<Vec<ArchivedChatItem>>,
+        version: i64,
+    ) -> bool {
+        if !should_apply_archived_list_snapshot(self.version, version) {
+            return false;
+        }
+        if let Some(list) = items {
+            self.apply_snapshot_preserving_in_flight(list, version)
+        } else {
+            if version > self.version {
+                self.version = version;
+            }
+            false
+        }
+    }
+
+    /// Reconcile an `ArchivedThreadUpdated` completion, keeping `ack_version` separate from
+    /// `synced_snapshot`'s own `(items, snapshot_version)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_thread_updated(
+        &mut self,
+        thread_id: &str,
+        is_group: bool,
+        archived: bool,
+        previous_archived: bool,
+        op_seq: u64,
+        ack_version: i64,
+        synced_snapshot: Option<(Vec<ArchivedChatItem>, i64)>,
+        is_ok: bool,
+    ) -> bool {
+        let canonical = canonical_archived_thread_id(thread_id, is_group);
+        let is_latest = self.op_seq.get(&canonical).copied() == Some(op_seq);
+        if !is_ok {
+            if is_latest {
+                let rollback = self
+                    .rollback_baseline
+                    .remove(&canonical)
+                    .unwrap_or(previous_archived);
+                if !canonical.is_empty() {
+                    self.confirmed_seq.insert(canonical, op_seq);
+                }
+                return self.set_local(thread_id, is_group, rollback);
+            }
+            return false;
+        }
+        if ack_version > self.version {
+            self.version = ack_version;
+        }
+        let prev_confirmed = self.confirmed_seq.get(&canonical).copied().unwrap_or(0);
+        if is_latest {
+            self.rollback_baseline.remove(&canonical);
+            if !canonical.is_empty() && op_seq > prev_confirmed {
+                self.confirmed_seq.insert(canonical, op_seq);
+            }
+            if let Some((list, snap_ver)) = synced_snapshot {
+                if self.apply_snapshot_preserving_in_flight(list, snap_ver) {
+                    return true;
+                }
+            }
+            self.set_local(thread_id, is_group, archived)
+        } else {
+            if !canonical.is_empty() && op_seq > prev_confirmed {
+                self.confirmed_seq.insert(canonical.clone(), op_seq);
+                if let Some(baseline) = self.rollback_baseline.get_mut(&canonical) {
+                    *baseline = archived;
+                }
+            }
+            if let Some((list, snap_ver)) = synced_snapshot {
+                return self.apply_snapshot_preserving_in_flight(list, snap_ver);
+            }
+            false
+        }
+    }
+
+    /// Remove a group after leaving it and clear any pending rollback state for that group.
+    pub fn on_group_left(&mut self, group_id: &str) -> bool {
+        let canonical = canonical_archived_thread_id(group_id, true);
+        if !canonical.is_empty() {
+            self.rollback_baseline.remove(&canonical);
+            self.op_seq.remove(&canonical);
+            self.confirmed_seq.remove(&canonical);
+        }
+        self.set_local(group_id, true, false)
+    }
+
+    /// Reset all per-account archived membership state across account switches or sign-out.
+    pub fn reset(&mut self) {
+        self.archived_threads.clear();
+        self.version = 0;
+        self.op_seq.clear();
+        self.confirmed_seq.clear();
+        self.rollback_baseline.clear();
+    }
+}
+
+/// Outcome of validating a resync snapshot fetched after `needSync`/`needResync`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchivedResyncEval {
+    Apply {
+        items: Vec<ArchivedChatItem>,
+        snapshot_version: i64,
+    },
+    StillPending,
+}
+
+/// Validate a resync snapshot against `required_version` using the snapshot's own version.
+pub fn evaluate_archived_resync_snapshot(
+    required_version: i64,
+    snap: ArchivedChatListSnapshot,
+) -> ArchivedResyncEval {
+    match snap.items {
+        Some(items) if should_apply_archived_list_snapshot(required_version, snap.version) => {
+            ArchivedResyncEval::Apply {
+                items,
+                snapshot_version: snap.version,
+            }
+        }
+        _ => ArchivedResyncEval::StillPending,
+    }
+}
+
+/// Return whether a background archived-list sync response should advance state and notify GUI.
+///
+/// Suppresses itemless responses while a resync is pending so GUI's snapshot version cannot
+/// advance ahead of the worker's `ARCHIVED_CHAT_VERSION` and reject a subsequent item-bearing
+/// resync snapshot that satisfies `pending_resync_version`.
+pub fn should_emit_archived_list_sync(
+    current_version: i64,
+    pending_resync_version: Option<i64>,
+    incoming_version: i64,
+    has_items: bool,
+) -> bool {
+    if !has_items && pending_resync_version.is_some() {
+        return false;
+    }
+    let min_ver = current_version.max(pending_resync_version.unwrap_or(0));
+    should_apply_archived_list_snapshot(min_ver, incoming_version)
+}
+
+/// Tracks an unfinished server-requested archived-list resync across coalesced retries
+/// and account activation changes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ArchivedResyncState {
+    pending_min_version: Option<i64>,
+    activation_gen: u64,
+    active_retry_id: Option<u64>,
+    next_retry_id: u64,
+}
+
+impl ArchivedResyncState {
+    pub const fn new() -> Self {
+        Self {
+            pending_min_version: None,
+            activation_gen: 0,
+            active_retry_id: None,
+            next_retry_id: 0,
+        }
+    }
+
+    /// Record a pending resync requirement for `activation_gen` without spawning a retry loop.
+    pub fn record_pending(&mut self, required_version: i64, activation_gen: u64) {
+        if activation_gen < self.activation_gen {
+            return;
+        }
+        if self.activation_gen != activation_gen {
+            self.pending_min_version = None;
+            self.active_retry_id = None;
+            self.activation_gen = activation_gen;
+        }
+        let req = required_version.max(0);
+        self.pending_min_version = Some(
+            self.pending_min_version
+                .map_or(req, |existing| existing.max(req)),
+        );
+    }
+
+    /// Mark a resync as pending for `activation_gen` at `required_version`.
+    ///
+    /// Returns `Some(retry_id)` when the caller should spawn a coalesced retry loop, or `None`
+    /// when an active retry loop is already running for this activation or `activation_gen` is stale.
+    pub fn mark_pending(&mut self, required_version: i64, activation_gen: u64) -> Option<u64> {
+        if activation_gen < self.activation_gen {
+            return None;
+        }
+        self.record_pending(required_version, activation_gen);
+        if self.active_retry_id.is_none() {
+            self.next_retry_id = self.next_retry_id.wrapping_add(1).max(1);
+            let retry_id = self.next_retry_id;
+            self.active_retry_id = Some(retry_id);
+            Some(retry_id)
+        } else {
+            None
+        }
+    }
+
+    /// Return the required minimum snapshot version if a resync is pending for `activation_gen`.
+    pub fn pending_version(&self, activation_gen: u64) -> Option<i64> {
+        (self.activation_gen == activation_gen)
+            .then_some(self.pending_min_version)
+            .flatten()
+    }
+
+    /// Return the active retry loop token if one is running for `activation_gen`.
+    pub fn active_retry_id(&self, activation_gen: u64) -> Option<u64> {
+        (self.activation_gen == activation_gen)
+            .then_some(self.active_retry_id)
+            .flatten()
+    }
+
+    /// Clear the pending resync when an item-bearing snapshot satisfies the pending version.
+    ///
+    /// Preserves `active_retry_id` ownership so an uncancelled sleeping loop cannot collide
+    /// with a newly spawned retry; callers that abort the active task should also call
+    /// [`Self::cancel_active_retry`].
+    pub fn complete_with_snapshot(
+        &mut self,
+        activation_gen: u64,
+        snapshot_version: i64,
+        has_items: bool,
+    ) -> bool {
+        if self.activation_gen != activation_gen {
+            return false;
+        }
+        match self.pending_min_version {
+            Some(required) => {
+                if has_items && should_apply_archived_list_snapshot(required, snapshot_version) {
+                    self.pending_min_version = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        }
+    }
+
+    /// Release the active retry slot after the caller has cancelled the running retry task.
+    pub fn cancel_active_retry(&mut self, activation_gen: u64) {
+        if self.activation_gen == activation_gen {
+            self.active_retry_id = None;
+        }
+    }
+
+    /// Mark the coalesced retry loop `retry_id` as stopped while preserving any unsatisfied
+    /// pending version. Ignores stale completions from superseded retry loops.
+    pub fn finish_retry_loop(&mut self, activation_gen: u64, retry_id: u64) -> bool {
+        if self.activation_gen == activation_gen && self.active_retry_id == Some(retry_id) {
+            self.active_retry_id = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancel any pending resync and retry loop when the active account activation changes.
+    pub fn reset_for_activation(&mut self, activation_gen: u64) {
+        if activation_gen < self.activation_gen {
+            return;
+        }
+        self.pending_min_version = None;
+        self.active_retry_id = None;
+        self.activation_gen = activation_gen;
+    }
+}
+
 #[cfg(test)]
 mod attachment_tests {
     use super::*;
