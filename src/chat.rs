@@ -11500,11 +11500,8 @@ pub struct MuteControlEvent {
     pub settings_until: Option<i64>,
 }
 
-/// Parse `act_type: "mute"` items inside WebSocket `cmd 601`/`602`/`603` or `lp_control`
-/// payloads (`_processMuteConversations` in Zalo PC `app.asar`, #67).
-pub fn extract_mute_controls(data_node: &Value, now_unix: i64) -> Vec<MuteControlEvent> {
-    let mut out = Vec::new();
-    let mut candidates: Vec<&Value> = Vec::new();
+fn collect_control_candidates(data_node: &Value) -> Vec<&Value> {
+    let mut candidates = Vec::new();
     if let Some(arr) = data_node.get("controls").and_then(Value::as_array) {
         candidates.extend(arr.iter());
     } else if let Some(arr) = data_node.as_array() {
@@ -11518,6 +11515,21 @@ pub fn extract_mute_controls(data_node: &Value, now_unix: i64) -> Vec<MuteContro
     } else {
         candidates.push(data_node);
     }
+    candidates
+}
+
+pub fn has_mute_control_items(data_node: &Value) -> bool {
+    collect_control_candidates(data_node).into_iter().any(|item| {
+        let c = item.get("content").unwrap_or(item);
+        c.get("act_type").and_then(Value::as_str) == Some("mute")
+    })
+}
+
+/// Parse `act_type: "mute"` items inside WebSocket `cmd 601`/`602`/`603` or `lp_control`
+/// payloads (`_processMuteConversations` in Zalo PC `app.asar`, #67).
+pub fn extract_mute_controls(data_node: &Value, now_unix: i64) -> Vec<MuteControlEvent> {
+    let mut out = Vec::new();
+    let candidates = collect_control_candidates(data_node);
 
     for item in candidates {
         let c = item.get("content").unwrap_or(item);

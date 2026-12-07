@@ -2,7 +2,7 @@
 
 use serde_json::json;
 use zalo_rust::call::decode_polled_control_events;
-use zalo_rust::chat::{extract_mute_controls, Thread};
+use zalo_rust::chat::{extract_mute_controls, has_mute_control_items, Thread};
 use zalo_rust::unread::{extract_mute_map, merge_mute_metadata_at};
 
 fn make_thread(id: &str, is_group: bool) -> Thread {
@@ -239,4 +239,46 @@ fn decode_polled_control_events_preserves_mute_events_when_cursor_is_live() {
     assert_eq!(decoded.mute[0].thread_id, "g7002");
     assert!(decoded.mute[0].muted);
     assert!(!decoded.mute_needs_resync);
+}
+
+#[test]
+fn decode_polled_control_events_requests_mute_resync_when_initial_cursor_has_only_expired_set() {
+    let payload = json!({
+        "controls": [
+            {
+                "content": {
+                    "act_type": "mute",
+                    "act": "set",
+                    "data": {
+                        "toId": "7003",
+                        "muteType": 1,
+                        "muteMode": 1,
+                        "duration": 3600,
+                        "systemTime": 1_700_000_000
+                    }
+                }
+            }
+        ]
+    });
+
+    let decoded = decode_polled_control_events(&payload, true, 1_700_010_000);
+    assert!(decoded.mute.is_empty());
+    assert!(decoded.mute_needs_resync);
+}
+
+#[test]
+fn has_mute_control_items_returns_false_when_no_mute_controls_present() {
+    let payload = json!({
+        "controls": [
+            {
+                "content": {
+                    "act_type": "typing",
+                    "act": "typing",
+                    "data": {}
+                }
+            }
+        ]
+    });
+
+    assert!(!has_mute_control_items(&payload));
 }

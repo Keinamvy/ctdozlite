@@ -1084,7 +1084,7 @@ pub fn decode_polled_control_events(
             archived_chat,
             archived_chat_status: Vec::new(),
             archived_status_needs_resync: !archived_chat_status.is_empty(),
-            mute_needs_resync: !mute.is_empty(),
+            mute_needs_resync: crate::chat::has_mute_control_items(data_node),
         };
     }
     let sync = crate::chat::extract_mobile_sync_controls(data_node);
@@ -1135,7 +1135,8 @@ pub async fn poll_control_events_full(
     }
     state.update_from_response(data_node);
     crate::chat::dispatch_file_done_controls(data_node);
-    let events = decode_polled_control_events(data_node, is_initial_cursor, ts);
+    let decode_now = crate::login::unix_now();
+    let events = decode_polled_control_events(data_node, is_initial_cursor, decode_now);
     if !is_initial_cursor && !events.voip.is_empty() {
         trace_line(
             "CTRL",
