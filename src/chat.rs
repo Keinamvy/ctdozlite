@@ -9873,12 +9873,17 @@ impl GroupPollAnchor {
             oldest_ts: t
                 .messages
                 .iter()
-                .map(|m| m.ts)
+                .map(Self::ts)
                 .filter(|&ts| ts > 0)
                 .min()
                 .unwrap_or(0),
             ids,
         })
+    }
+
+    /// Legacy rows may hold seconds; every edge comparison is in milliseconds.
+    fn ts(m: &ChatMessage) -> i64 {
+        crate::clock::normalize_ts_ms(m.ts)
     }
 
     fn knows(&self, m: &ChatMessage) -> bool {
@@ -9908,11 +9913,28 @@ pub fn merge_last_msgs_previews(
     resp: &Value,
     anchors: &std::collections::HashMap<String, GroupPollAnchor>,
 ) {
+    // By id alone (merge_previews may re-stamp a matched row's time): rows already in the
+    // thread, from SQLite or the queue poll, are never dropped here.
+    let before: std::collections::HashMap<String, std::collections::HashSet<String>> = threads
+        .iter()
+        .filter(|t| anchors.contains_key(&t.id))
+        .map(|t| {
+            (
+                t.id.clone(),
+                t.messages.iter().map(|m| m.id.clone()).collect(),
+            )
+        })
+        .collect();
     merge_previews(threads, resp);
     for t in threads.iter_mut() {
-        if let Some(anchor) = anchors.get(&t.id).filter(|a| a.oldest_ts > 0) {
-            t.messages
-                .retain(|m| m.ts <= 0 || m.ts >= anchor.oldest_ts || anchor.knows(m));
+        if let (Some(anchor), Some(before)) = (
+            anchors.get(&t.id).filter(|a| a.oldest_ts > 0),
+            before.get(&t.id),
+        ) {
+            t.messages.retain(|m| {
+                let ts = GroupPollAnchor::ts(m);
+                ts <= 0 || ts >= anchor.oldest_ts || anchor.knows(m) || before.contains(&m.id)
+            });
         }
     }
 }

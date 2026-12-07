@@ -348,3 +348,25 @@ fn last_msgs_poll_keeps_group_echo_reconciled_to_an_earlier_server_time() {
     assert_eq!(threads[0].messages.len(), 2);
     assert_eq!(threads[0].messages[0].id, "1999");
 }
+
+#[test]
+fn last_msgs_poll_keeps_rows_the_queue_poll_already_added() {
+    let mut threads = vec![group(vec![at("2000", 2_000_000), at("2001", 2_001_000)])];
+    let anchors = zalo_rust::chat::group_poll_anchors(&threads);
+    // The queue poll runs between the anchor snapshot and get-last-msgs.
+    threads[0].messages.insert(0, at("1500", 1_500_000));
+    let resp = json!({"error_code": 0, "data": [{"messages": []}]});
+    zalo_rust::chat::merge_last_msgs_previews(&mut threads, &resp, &anchors);
+    assert!(ids(&threads[0]).contains(&"1500"));
+}
+
+#[test]
+fn last_msgs_poll_compares_second_and_millisecond_timestamps_alike() {
+    // A preview stamped in seconds is newer than the stored row in milliseconds.
+    let mut threads = vec![group(vec![at("2000", 1_700_000_000_000)])];
+    poll_previews(
+        &mut threads,
+        vec![preview("group-1", "2001", 1_700_000_100)],
+    );
+    assert!(ids(&threads[0]).contains(&"2001"));
+}
