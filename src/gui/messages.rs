@@ -2600,7 +2600,7 @@ pub(super) fn render_message_body(
             if let Some(tex) = sticker_textures.get(&key) {
                 crate::gui::mark_texture_used(&key);
                 let [tw, th] = tex.size();
-                if tw <= 2 || th <= 2 {
+                if (tw <= 2 || th <= 2) && !thumb_url.starts_with("backup-media:") {
                     // Expired or empty tombstone image on Zalo CDN (e.g. 1x1 jpeg)
                     let ph_w = max_text_width.min(260.0).max(110.0);
                     let ph_frame = egui::Frame::none()
@@ -2731,7 +2731,21 @@ pub(super) fn render_message_body(
                     text_col.linear_multiply(0.45),
                 );
                 let clipped = ui.painter().with_clip_rect(rect.shrink(6.0));
-                if exhausted {
+                if exhausted && thumb_url.starts_with("backup-media:") {
+                    clipped.text(
+                        rect.center() + Vec2::new(0.0, 12.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Lưu tệp ảnh đã khôi phục",
+                        FontId::proportional(12.0),
+                        pal.link_text,
+                    );
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        body_action = Some(BubbleAction::SaveMedia {
+                            url: open_target,
+                            file_name: title_label,
+                        });
+                    }
+                } else if exhausted {
                     clipped.text(
                         rect.center() + Vec2::new(0.0, 10.0),
                         egui::Align2::CENTER_CENTER,
@@ -3915,6 +3929,36 @@ fn render_attachment_card(
     preview_loading: bool,
     preview_error: Option<&str>,
 ) -> Option<BubbleAction> {
+    if let Some(url) = &msg.backup_media_ref {
+        if kind == AttachmentKind::Image {
+            return render_image_file_card(
+                ui,
+                msg,
+                file_name,
+                text_col,
+                pal,
+                max_text_width,
+                sticker_textures,
+                loading_stickers,
+                failed_stickers,
+                preview,
+                preview_loading,
+                preview_error,
+            );
+        }
+        return ui.button(format!("Lưu tệp đã khôi phục: {file_name}")).clicked().then(|| {
+            if kind == AttachmentKind::Video {
+                return BubbleAction::SaveMedia {
+                    url: url.clone(),
+                    file_name: file_name.to_string(),
+                };
+            }
+            BubbleAction::DownloadFile {
+                url: url.clone(),
+                file_name: file_name.to_string(),
+            }
+        });
+    }
     match kind {
         AttachmentKind::Image => render_image_file_card(
             ui,
@@ -3976,15 +4020,15 @@ fn render_image_file_card(
     preview_loading: bool,
     preview_error: Option<&str>,
 ) -> Option<BubbleAction> {
-    let preview_url = msg
-        .link_thumb
-        .as_deref()
-        .filter(|u| !u.is_empty() && !u.to_ascii_lowercase().contains("/renewmedia"))
-        .or_else(|| {
-            msg.link_url
-                .as_deref()
-                .filter(|u| !u.is_empty() && !u.to_ascii_lowercase().contains("/renewmedia"))
-        });
+    let local_url = msg.backup_media_ref.as_deref();
+    let preview_url = local_url.filter(|url| {
+        !crate::gui::is_sticker_fetch_exhausted(failed_stickers, &crate::gui::thumb_cache_key(url))
+    }).or_else(|| {
+        [msg.link_thumb.as_deref(), msg.link_url.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|u| !u.is_empty() && !u.to_ascii_lowercase().contains("/renewmedia"))
+    });
 
     if let Some(url) = preview_url {
         let key = crate::gui::thumb_cache_key(url);
@@ -3997,7 +4041,7 @@ fn render_image_file_card(
         );
         let tex = sticker_textures.get(&key).filter(|t| {
             let [tw, th] = t.size();
-            tw > 2 && th > 2
+            url.starts_with("backup-media:") || (tw > 2 && th > 2)
         });
         if tex.is_some() {
             crate::gui::mark_texture_used(&key);
@@ -4006,8 +4050,9 @@ fn render_image_file_card(
         if tex.is_some() || loading {
             let (thumb_w, thumb_h) = image_file_preview_size(max_text_width);
             let full_url = msg
-                .link_url
+                .backup_media_ref
                 .as_deref()
+                .or(msg.link_url.as_deref())
                 .filter(|u| !u.is_empty() && !u.to_ascii_lowercase().contains("/renewmedia"))
                 .unwrap_or(url)
                 .to_string();
@@ -4141,7 +4186,7 @@ fn render_image_file_card(
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text("Tải ảnh về máy (thư mục Downloads)");
                     if save_resp.clicked() {
-                        if let Some(dl_url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
+                        if let Some(dl_url) = attachment_download_target(msg) {
                             action = Some(BubbleAction::SaveMedia {
                                 url: dl_url.to_string(),
                                 file_name: file_name.to_string(),
@@ -4667,7 +4712,7 @@ fn render_doc_card(
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text("Tải và lưu tập tin về máy tính");
         if save_resp.clicked() {
-            if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
+            if let Some(url) = attachment_download_target(msg) {
                 action = Some(BubbleAction::DownloadFile {
                     url: url.to_string(),
                     file_name: file_name.to_string(),
@@ -4809,8 +4854,18 @@ pub(super) fn is_zalo_file_or_video_message(msg: &ChatMessage) -> bool {
         })
 }
 
+pub(super) fn attachment_download_target(msg: &ChatMessage) -> Option<&str> {
+    [msg.backup_media_ref.as_deref(), msg.link_url.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|url| !url.is_empty())
+}
+
 /// Full-size URL the image viewer opens for a photo message (falls back to the thumb).
 pub(super) fn photo_open_target(msg: &ChatMessage, thumb_url: &str) -> String {
+    if let Some(url) = &msg.backup_media_ref {
+        return url.clone();
+    }
     msg.link_url
         .as_deref()
         .filter(|u| !u.is_empty() && crate::chat::is_safe_external_image_url(u))
@@ -4820,6 +4875,13 @@ pub(super) fn photo_open_target(msg: &ChatMessage, thumb_url: &str) -> String {
 }
 
 pub(super) fn photo_primary_url(msg: &ChatMessage) -> Option<&str> {
+    if let Some(url) = msg
+        .backup_media_ref
+        .as_deref()
+        .filter(|_| matches!(classify_attachment(msg), None | Some(AttachmentKind::Image)))
+    {
+        return Some(url);
+    }
     if let Some(th) = msg
         .link_thumb
         .as_deref()
@@ -5068,12 +5130,7 @@ fn render_photo_album_grid(
                     key.clone(),
                     thumb_url.to_string(),
                 );
-                let open_target = m
-                    .link_url
-                    .as_deref()
-                    .filter(|u| !u.is_empty() && crate::chat::is_zalo_photo_cdn_url(u))
-                    .unwrap_or(thumb_url)
-                    .to_string();
+                let open_target = photo_open_target(m, thumb_url);
                 let size = Vec2::splat(tile);
                 let is_exhausted = !sticker_textures.contains_key(&key)
                     && crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key);
@@ -5153,7 +5210,7 @@ fn render_photo_album_grid(
                 if save_clicked {
                     action = Some(BubbleAction::SaveMedia {
                         url: open_target,
-                        file_name: "Hình ảnh".to_string(),
+                        file_name: m.link_title.clone().unwrap_or_else(|| "Hình ảnh".into()),
                     });
                 } else if open_clicked {
                     if is_exhausted {
@@ -6323,16 +6380,14 @@ fn compute_context_menu_metrics(msg: &ChatMessage, now_ms: i64) -> ContextMenuMe
     if !vanished && is_zalo_photo_message(msg) && photo_primary_url(msg).is_some() {
         rows += 2;
     }
-    if !vanished && is_zalo_file_or_video_message(msg) {
-        if msg.link_url.as_deref().is_some_and(|u| !u.is_empty()) {
-            if matches!(
-                classify_attachment(msg),
-                Some(AttachmentKind::Voice | AttachmentKind::Audio)
-            ) {
-                rows += 1;
-            }
+    if !vanished && is_zalo_file_or_video_message(msg) && attachment_download_target(msg).is_some() {
+        if msg.link_url.as_deref().is_some_and(|url| !url.is_empty()) && matches!(
+            classify_attachment(msg),
+            Some(AttachmentKind::Voice | AttachmentKind::Audio)
+        ) {
             rows += 1;
         }
+        rows += 1;
     }
     if crate::chat::can_edit_message(msg, now_ms) {
         rows += 1;
@@ -6785,11 +6840,7 @@ pub(super) fn bubble_context_menu(
                             {
                                 action = Some(BubbleAction::OpenImagePopup {
                                     tex_key: crate::gui::thumb_cache_key(thumb_url),
-                                    full_url: msg
-                                        .link_url
-                                        .clone()
-                                        .filter(|u| !u.is_empty())
-                                        .unwrap_or_else(|| thumb_url.to_string()),
+                                    full_url: photo_open_target(msg, thumb_url),
                                     title: msg
                                         .link_title
                                         .clone()
@@ -6812,11 +6863,7 @@ pub(super) fn bubble_context_menu(
                                 .clicked()
                             {
                                 action = Some(BubbleAction::SaveMedia {
-                                    url: msg
-                                        .link_url
-                                        .clone()
-                                        .filter(|u| !u.is_empty())
-                                        .unwrap_or_else(|| thumb_url.to_string()),
+                                    url: photo_open_target(msg, thumb_url),
                                     file_name: msg.link_title.clone().unwrap_or_default(),
                                 });
                                 close_menu = true;
@@ -6826,29 +6873,31 @@ pub(super) fn bubble_context_menu(
 
                     // 7. Nếu là file / video / voice: Lưu tập tin (+ Nghe thoại cho voice)
                     if !vanished && is_zalo_file_or_video_message(msg) {
-                        if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
+                        if let Some(url) = attachment_download_target(msg) {
                             let resolved_name = crate::chat::resolve_attachment_file_name(
                                 msg.link_title.as_deref(),
                                 msg.text.trim(),
-                                url,
+                                msg.link_url.as_deref().unwrap_or_default(),
                             );
                             let label = if resolved_name.chars().count() > 18 {
                                 format!("Lưu \"{}…\"", truncate_chars(&resolved_name, 16))
                             } else {
                                 format!("Lưu \"{resolved_name}\"")
                             };
-                            if matches!(
-                                classify_attachment(msg),
-                                Some(AttachmentKind::Voice | AttachmentKind::Audio)
-                            ) && menu_item(ui, lucide::MIC, "Nghe tin nhắn thoại", pal.text_primary)
-                                .clicked()
-                            {
-                                action = Some(BubbleAction::PlayVoice {
-                                    url: url.to_string(),
-                                    file_name: resolved_name.clone(),
-                                    msg_id: msg.id.clone(),
-                                });
-                                close_menu = true;
+                            if let Some(remote_url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
+                                if matches!(
+                                    classify_attachment(msg),
+                                    Some(AttachmentKind::Voice | AttachmentKind::Audio)
+                                ) && menu_item(ui, lucide::MIC, "Nghe tin nhắn thoại", pal.text_primary)
+                                    .clicked()
+                                {
+                                    action = Some(BubbleAction::PlayVoice {
+                                        url: remote_url.to_string(),
+                                        file_name: resolved_name.clone(),
+                                        msg_id: msg.id.clone(),
+                                    });
+                                    close_menu = true;
+                                }
                             }
                             // Photos and videos go to the OS Downloads folder; other files keep
                             // the configurable per-account download folder.
@@ -7144,6 +7193,13 @@ pub(super) fn resolve_quote_view(
                 classify_attachment(t) == Some(AttachmentKind::Video)
                     || t.kind == crate::message_model::MessageKind::Video
             }));
+    let image_target = quoted_target.filter(|target| {
+        target.backup_media_ref.is_none()
+            || matches!(
+                classify_attachment(target),
+                None | Some(AttachmentKind::Image | AttachmentKind::Video)
+            )
+    });
     let thumb_url = if is_recalled_quote {
         None
     } else {
@@ -7156,7 +7212,7 @@ pub(super) fn resolve_quote_view(
                     .map(str::to_string)
             })
             .or_else(|| {
-                quoted_target.and_then(|target| {
+                image_target.and_then(|target| {
                     photo_primary_url(target)
                         .map(str::to_string)
                         .or_else(|| target.link_thumb.clone().filter(|u| !u.is_empty()))
@@ -7166,7 +7222,7 @@ pub(super) fn resolve_quote_view(
     let thumb_fallback_url = if is_recalled_quote {
         None
     } else {
-        quoted_target
+        image_target
             .and_then(|t| t.link_url.as_deref())
             .filter(|u| {
                 !u.is_empty()

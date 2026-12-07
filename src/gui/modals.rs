@@ -2824,6 +2824,44 @@ impl ZaloGuiApp {
                                                         }
                                                     });
                                                 });
+                                            ui.add_space(16.0);
+                                            ui.label(RichText::new("Nhập bản sao lưu Zalo Desktop (.zl.zip)").color(pal.text_primary).size(13.5).strong());
+                                            ui.label(RichText::new("Đăng nhập cùng tài khoản đã tạo bản sao lưu. Giá trị UIN nội bộ chỉ dùng tại máy và không được lưu.").color(pal.text_secondary).size(12.2));
+                                            ui.hyperlink_to("Hướng dẫn lấy UIN từ phiên Zalo đã đăng nhập", "https://imtien.com/software-development/decrypting-zalo-desktop-backups/");
+                                            ui.collapsing("Các bước trên Windows", |ui| {
+                                                ui.label("1. Thoát hoàn toàn Zalo từ khay hệ thống. Mở Zalo.exe trong thư mục phiên bản với --remote-debugging-address=127.0.0.1 --remote-debugging-port=9229.");
+                                                ui.label("2. Trong Chrome/Edge, mở chrome://inspect, kết nối localhost:9229, chọn trang Zalo chính. Dùng đoạn JavaScript trong hướng dẫn để lấy UIN nội bộ.");
+                                                ui.label("3. Thoát phiên Zalo có debugger, mở Zalo bình thường, rồi nhập UIN vào ô bên dưới. Không chia sẻ UIN.");
+                                            });
+                                            let backup_busy = self.backup_operation.is_some();
+                                            let backup_ready = self.is_logged_in && !self.user_uin.is_empty() && !backup_busy;
+                                            if ui.add_enabled(backup_ready, egui::Button::new("Chọn bản sao lưu…")).clicked() {
+                                                self.start_backup_operation("Đang chọn bản sao lưu…", |operation| WorkerCmd::PickDesktopBackup { operation });
+                                            }
+                                            if let Some(path) = &self.backup_file { ui.label(path.file_name().unwrap_or_default().to_string_lossy()); }
+                                            ui.label("Thoát Zalo hoàn toàn từ khay hệ thống, rồi chọn Tự tìm khóa. Ứng dụng sẽ mở Zalo tạm thời và tự xác minh khóa trên máy này.");
+                                            if ui.add_enabled(backup_ready && self.backup_operation.is_none() && self.backup_file.is_some(), egui::Button::new("Tự tìm khóa từ Zalo")).clicked() {
+                                                if let Some(path) = self.backup_file.clone() {
+                                                    self.start_backup_operation("Đang mở Zalo và tìm khóa…", |operation| WorkerCmd::RecoverDesktopBackupKey { path, operation });
+                                                }
+                                            }
+                                            ui.add(egui::TextEdit::singleline(&mut *self.backup_key).password(true).hint_text("UIN nội bộ (32 ký tự)"));
+                                            if let Some(operation) = &self.backup_operation {
+                                                ui.spinner();
+                                                if ui.add_enabled(!operation.is_cancelled(), egui::Button::new("Dừng tác vụ")).clicked() {
+                                                    operation.cancel();
+                                                    self.backup_status = "Đang dừng tác vụ…".into();
+                                                }
+                                            } else {
+                                                let ready = backup_ready && self.backup_file.is_some() && self.backup_key.len() == 32;
+                                                if ui.add_enabled(ready, egui::Button::new("Nhập bản sao lưu")).clicked() {
+                                                    if let Some(path) = self.backup_file.clone() {
+                                                        let key = zeroize::Zeroizing::new(std::mem::take(&mut *self.backup_key));
+                                                        self.start_backup_operation("Đang nhập bản sao lưu…", |operation| WorkerCmd::ImportDesktopBackup { path, key, operation });
+                                                    }
+                                                }
+                                            }
+                                            if !self.backup_status.is_empty() { ui.label(RichText::new(&self.backup_status).color(pal.text_secondary).size(12.0)); }
                                             });
                                         }
                                         SettingsTab::DataStorage => {

@@ -233,7 +233,7 @@ impl ZaloGuiApp {
         if full_url.is_empty() || !is_direct_img {
             return None;
         }
-        let hk = format!("hd_{}", crate::crypto::md5_hex(full_url));
+        let hk = media_texture_key("hd_", full_url);
         self.request_sticker_image(hk.clone(), full_url.to_string());
         Some(hk)
     }
@@ -3022,7 +3022,7 @@ impl ZaloGuiApp {
                                     .or(m.link_thumb.as_deref())
                                     .or(m.link_url.as_deref())
                                     .filter(|u| !u.is_empty())?;
-                                let full = m.link_url.as_deref().unwrap_or(thumb).to_string();
+                                let full = photo_open_target(m, thumb);
                                 let title = m
                                     .link_title
                                     .clone()
@@ -3051,11 +3051,11 @@ impl ZaloGuiApp {
                                 if !is_zalo_file_or_video_message(m) {
                                     return None;
                                 }
-                                let url = m.link_url.as_deref().unwrap_or("").to_string();
+                                let url = attachment_download_target(m).unwrap_or_default().to_string();
                                 let fname = crate::chat::resolve_attachment_file_name(
                                     m.link_title.as_deref(),
                                     m.text.trim(),
-                                    &url,
+                                    m.link_url.as_deref().unwrap_or_default(),
                                 );
                                 let display_name = if fname.trim().is_empty() {
                                     m.link_title
@@ -5074,6 +5074,7 @@ impl ZaloGuiApp {
                                                                 .settings
                                                                 .download_dir
                                                                 .clone(),
+                                                            backup_scope: backup_media_scope(),
                                                         });
                                                     }
                                                 }
@@ -8091,6 +8092,7 @@ impl ZaloGuiApp {
                                             url,
                                             file_name,
                                             download_dir: self.settings.download_dir.clone(),
+                                            backup_scope: backup_media_scope(),
                                         });
                                     }
                                 }
