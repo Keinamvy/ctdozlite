@@ -560,6 +560,8 @@ where
         .to_string();
     let pub_key = generate_sync_public_key_for(&uin);
     let before_total: usize = threads.iter().map(|t| t.messages.len()).sum();
+    // Before any merge, as in `poll_new_messages`: the stale get-last-msgs block comes here too.
+    let anchors = chat::group_poll_anchors(threads);
     let mut warnings = Vec::new();
 
     if send_phone_prompt {
@@ -944,7 +946,7 @@ where
         "🔄 Đang đồng bộ tin nhắn các cuộc trò chuyện 1-1 & nhóm…".to_string(),
     );
     match chat::get_last_msgs(s, &[]).await {
-        Ok(response) => chat::merge_previews(threads, &response),
+        Ok(response) => chat::merge_last_msgs_previews(threads, &response, &anchors),
         Err(error) => warnings.push(format!(
             "Tải danh sách hội thoại: {}",
             sync_error_summary(&error)
@@ -969,7 +971,7 @@ where
             break;
         }
         match chat::get_last_msgs(s, chunk).await {
-            Ok(response) => chat::merge_previews(threads, &response),
+            Ok(response) => chat::merge_last_msgs_previews(threads, &response, &anchors),
             Err(error) => warnings.push(format!(
                 "Tải tin nhắn xem trước lô {}: {}",
                 idx + 1,
