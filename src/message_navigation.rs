@@ -81,3 +81,45 @@ pub fn message_reply_reference(message: &ChatMessage) -> Option<String> {
 pub(crate) fn render_limit_for_target(current: usize, count: usize, target: usize) -> usize {
     current.max(count.saturating_sub(target.saturating_sub(3)))
 }
+
+/// Newest-message window after a merge. While `pinned_top` (the top drawn row, taken at the
+/// bottom of the chat) is still there, rows merged above it stay undrawn; else grow by `added`.
+pub(crate) fn render_limit_after_merge(
+    messages: &[ChatMessage],
+    pinned_top: Option<&str>,
+    current: usize,
+    added: usize,
+) -> usize {
+    match pinned_top.and_then(|id| messages.iter().position(|m| m.id == id)) {
+        Some(top) => messages.len() - top,
+        None => current + added,
+    }
+}
+
+#[cfg(test)]
+mod render_window_tests {
+    use super::*;
+
+    fn rows(ids: &[&str]) -> Vec<ChatMessage> {
+        ids.iter()
+            .map(|id| ChatMessage {
+                id: (*id).to_string(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_merged_above_the_pinned_top_stay_undrawn() {
+        // Window drew [c, d]; history added a, b above and e below.
+        let msgs = rows(&["a", "b", "c", "d", "e"]);
+        assert_eq!(render_limit_after_merge(&msgs, Some("c"), 2, 3), 3);
+    }
+
+    #[test]
+    fn without_a_pin_the_window_grows_by_the_added_rows() {
+        let msgs = rows(&["a", "b", "c"]);
+        assert_eq!(render_limit_after_merge(&msgs, None, 1, 2), 3);
+        assert_eq!(render_limit_after_merge(&msgs, Some("gone"), 1, 2), 3);
+    }
+}
