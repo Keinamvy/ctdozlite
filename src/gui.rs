@@ -2441,6 +2441,8 @@ pub struct ZaloGuiApp {
     local_history_failed: bool,
     /// The open chat was within the scroll-to-bottom button's reach last frame.
     chat_near_bottom: bool,
+    /// Threads with a "Tải thêm" server request in flight: its rows are drawn, not pinned away.
+    older_load_requested: HashSet<String>,
     quote_jump: Option<QuoteJump>,
     /// Twemoji textures painted over emoji glyphs at the end of each frame.
     color_emoji: color_emoji::ColorEmoji,
@@ -2883,6 +2885,7 @@ impl ZaloGuiApp {
             local_history_sequence: 0,
             local_history_failed: false,
             chat_near_bottom: true,
+            older_load_requested: HashSet::new(),
             quote_jump: None,
             color_emoji: Default::default(),
             ime_active: false,
@@ -4740,7 +4743,9 @@ impl ZaloGuiApp {
                                 let old_len = existing.messages.len();
                                 // At the bottom of the open chat, its top drawn row stays the top.
                                 let pinned_top = (existing.id == self.chat_render_window.0
-                                    && self.chat_near_bottom)
+                                    && self.chat_near_bottom
+                                    && !(is_history_delivery
+                                        && self.older_load_requested.contains(&existing.id)))
                                     .then(|| {
                                         existing
                                             .messages
@@ -6444,6 +6449,7 @@ impl ZaloGuiApp {
                         continue;
                     }
                     self.hydrating_threads.remove(&thread_id);
+                    self.older_load_requested.remove(&thread_id);
                     if completed {
                         self.hydrated_threads.insert(thread_id);
                     }

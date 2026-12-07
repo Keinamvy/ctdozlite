@@ -7683,6 +7683,9 @@ impl ZaloGuiApp {
                     if widen_window {
                         self.chat_render_window.1 += CHAT_RENDER_STEP;
                     }
+                    if load_older_clicked {
+                        self.older_load_requested.insert(thread_id.clone());
+                    }
                     self.apply_poll_ui(poll_fetches, poll_actions);
                     if let Some(msg) = custom_toast {
                         self.show_toast(msg);
