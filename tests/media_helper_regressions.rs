@@ -278,21 +278,26 @@ fn live_media_helper_probe_list_cameras_and_decode_eof_when_built() {
         "list-cameras output must parse cleanly: {list_text}"
     );
 
-    let mut dec_child = Command::new(&exe)
-        .args(["decode", "--width", "64", "--height", "48"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn helper decode");
-    if let Some(mut stdin) = dec_child.stdin.take() {
-        let _ = stdin.flush();
+    if probe_json["h264_decode"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && s != "none")
+    {
+        let mut dec_child = Command::new(&exe)
+            .args(["decode", "--width", "64", "--height", "48"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn helper decode");
+        if let Some(mut stdin) = dec_child.stdin.take() {
+            let _ = stdin.flush();
+        }
+        let dec_out = dec_child.wait_with_output().expect("wait helper decode");
+        assert!(
+            dec_out.status.success(),
+            "decode EOF exit failed: {}",
+            String::from_utf8_lossy(&dec_out.stderr)
+        );
+        assert!(dec_out.stdout.is_empty());
     }
-    let dec_out = dec_child.wait_with_output().expect("wait helper decode");
-    assert!(
-        dec_out.status.success(),
-        "decode EOF exit failed: {}",
-        String::from_utf8_lossy(&dec_out.stderr)
-    );
-    assert!(dec_out.stdout.is_empty());
 }
