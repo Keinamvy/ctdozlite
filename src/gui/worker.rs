@@ -1089,6 +1089,12 @@ pub(super) fn resp_error_code(resp: &serde_json::Value) -> Option<i64> {
         .filter(|c| *c != 0)
 }
 
+static MUTE_SYNC_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn bump_mute_sync_epoch() -> u64 {
+    MUTE_SYNC_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
 /// Fetch `/api/social/profile/getmute`, merge into `threads`, and emit `MuteSnapshotSynced`
 /// only when `getmute` succeeds (`error_code == 0`) for the currently active account.
 pub(super) async fn sync_mute_snapshot_for_session(
@@ -1096,17 +1102,97 @@ pub(super) async fn sync_mute_snapshot_for_session(
     threads: &mut [crate::chat::Thread],
     gui_tx: &GuiTx,
 ) {
-    if let Ok(mute_resp) = crate::chat::get_mute_conversations(s).await {
-        if resp_error_code(&mute_resp).is_none() {
+    let mute_epoch = MUTE_SYNC_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+    match crate::chat::get_mute_conversations(s).await {
+        Ok(mute_resp) => {
+            if let Some(code) = resp_error_code(&mute_resp) {
+                crate::logger::log_error("gui::mute_sync", &format!("getmute error_code={code}"));
+                return;
+            }
+            if MUTE_SYNC_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != mute_epoch {
+                return;
+            }
             crate::unread::merge_mute_metadata(threads, &mute_resp);
-            if session_matches_active(s) {
-                if let Some(mute_map) = crate::unread::extract_mute_map(
-                    &mute_resp,
-                    crate::login::unix_now() as i64,
-                ) {
-                    let _ = gui_tx.send(GuiEvent::MuteSnapshotSynced(mute_map));
+            if session_matches_active(s)
+                && MUTE_SYNC_EPOCH.load(std::sync::atomic::Ordering::SeqCst) == mute_epoch
+            {
+                match crate::unread::extract_mute_map(&mute_resp, crate::login::unix_now()) {
+                    Some(mute_map) => {
+                        let _ = gui_tx.send(GuiEvent::MuteSnapshotSynced(mute_map));
+                    }
+                    None => {
+                        crate::logger::log_error(
+                            "gui::mute_sync",
+                            "getmute response missing chatEntries/groupChatEntries",
+                        );
+                    }
                 }
             }
+        }
+        Err(err) => {
+            crate::logger::log_error("gui::mute_sync", &format!("getmute failed: {err}"));
+        }
+    }
+}
+
+async fn sync_mute_snapshot_only_for_session(
+    s: &Session,
+    uin: &str,
+    activation_gen: u64,
+    gui_tx: &GuiTx,
+    ctx: &egui::Context,
+) -> bool {
+    let mute_epoch = MUTE_SYNC_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+    match crate::chat::get_mute_conversations(s).await {
+        Ok(mute_resp) => {
+            if let Some(code) = resp_error_code(&mute_resp) {
+                crate::logger::log_error("gui::mute_sync", &format!("getmute error_code={code}"));
+                return false;
+            }
+            if !session_matches_activation(s, uin, activation_gen) {
+                return true;
+            }
+            if MUTE_SYNC_EPOCH.load(std::sync::atomic::Ordering::SeqCst) != mute_epoch {
+                return false;
+            }
+            match crate::unread::extract_mute_map(&mute_resp, crate::login::unix_now()) {
+                Some(mute_map) => {
+                    let _ = gui_tx.send(GuiEvent::MuteSnapshotSynced(mute_map));
+                    ctx.request_repaint();
+                    true
+                }
+                None => {
+                    crate::logger::log_error(
+                        "gui::mute_sync",
+                        "getmute response missing chatEntries/groupChatEntries",
+                    );
+                    false
+                }
+            }
+        }
+        Err(err) => {
+            crate::logger::log_error("gui::mute_sync", &format!("getmute failed: {err}"));
+            false
+        }
+    }
+}
+
+async fn resync_mute_snapshot_with_retry(
+    s: &Session,
+    uin: &str,
+    activation_gen: u64,
+    gui_tx: &GuiTx,
+    ctx: &egui::Context,
+) {
+    for backoff_secs in [0u64, 2, 4] {
+        if backoff_secs > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+        }
+        if !session_matches_activation(s, uin, activation_gen) {
+            return;
+        }
+        if sync_mute_snapshot_only_for_session(s, uin, activation_gen, gui_tx, ctx).await {
+            return;
         }
     }
 }
@@ -2678,6 +2764,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 crate::login::unix_now() as i64,
                                             );
                                             if !mute_evs.is_empty() {
+                                                bump_mute_sync_epoch();
                                                 let _ = gui_tx_ws
                                                     .send(GuiEvent::MuteEventsReceived(mute_evs));
                                                 ctx_ws.request_repaint();
@@ -2868,9 +2955,28 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         cb.handle_control_event(ev);
                                     }
                                     if !batch.mute.is_empty() && session_matches_active(&s_snap) {
+                                        bump_mute_sync_epoch();
                                         let _ = gui_tx_ctrl
                                             .send(GuiEvent::MuteEventsReceived(batch.mute));
                                         ctx_ctrl.request_repaint();
+                                    }
+                                    if batch.mute_needs_resync
+                                        && session_matches_activation(&s_snap, &cur_uin, poll_gen)
+                                    {
+                                        let s_mute = s_snap.clone();
+                                        let uin_mute = cur_uin.clone();
+                                        let gui_tx_mute = gui_tx_ctrl.clone();
+                                        let ctx_mute = ctx_ctrl.clone();
+                                        tokio::spawn(async move {
+                                            resync_mute_snapshot_with_retry(
+                                                &s_mute,
+                                                &uin_mute,
+                                                poll_gen,
+                                                &gui_tx_mute,
+                                                &ctx_mute,
+                                            )
+                                            .await;
+                                        });
                                     }
                                     if !batch.typing.is_empty() && session_matches_active(&s_snap) {
                                         let _ = gui_tx_ctrl
@@ -3478,6 +3584,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             duration_sec,
                             mute,
                         } => {
+                            bump_mute_sync_epoch();
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
@@ -3515,9 +3622,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         false
                                     }
                                 };
+                                let post_write_epoch = bump_mute_sync_epoch();
                                 if let Ok(mute_resp) = crate::chat::get_mute_conversations(&s).await
                                 {
-                                    if resp_error_code(&mute_resp).is_none() && session_matches_active(&s) {
+                                    if resp_error_code(&mute_resp).is_none()
+                                        && session_matches_active(&s)
+                                        && MUTE_SYNC_EPOCH
+                                            .load(std::sync::atomic::Ordering::SeqCst)
+                                            == post_write_epoch
+                                    {
                                         let sync_now = crate::login::unix_now() as i64;
                                         if let Some(mut mute_map) = crate::unread::extract_mute_map(
                                             &mute_resp,
