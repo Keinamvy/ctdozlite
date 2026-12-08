@@ -843,6 +843,12 @@ pub enum GuiEvent {
     },
     LoginFailed(String),
     ThreadsUpdated(Vec<Thread>),
+    /// Account- and epoch-scoped thread update emitted by Phone Sync V1/V2 importers.
+    SyncThreadsUpdated {
+        account: String,
+        epoch: u64,
+        threads: Vec<Thread>,
+    },
     StartupThreadsLoaded {
         account: String,
         epoch: u64,
@@ -4634,6 +4640,11 @@ impl ZaloGuiApp {
                     account,
                     epoch,
                     threads,
+                }
+                | GuiEvent::SyncThreadsUpdated {
+                    account,
+                    epoch,
+                    threads,
                 } => {
                     if self.user_uin != account || crate::account_manager::account_epoch() != epoch {
                         continue;
@@ -4803,7 +4814,7 @@ impl ZaloGuiApp {
                     self.finish_windows_quit(ctx);
                     break;
                 }
-                GuiEvent::StartupThreadsLoaded { .. } => {}
+                GuiEvent::StartupThreadsLoaded { .. } | GuiEvent::SyncThreadsUpdated { .. } => {}
                 GuiEvent::LocalHistoryLoaded { request, thread } => {
                     let Some(selected) = self.threads.get_mut(self.selected_thread_index) else {
                         continue;

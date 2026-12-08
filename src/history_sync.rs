@@ -7,7 +7,7 @@
 //!   drains `lp_chat` multi-batch queues (`getChatFromPolling`), batch-queries `/api/preloadconvers/get-last-msgs`
 //!   across all 1-1 and group threads in 25-thread chunks, and syncs recent cloud/group history into `zalo_history.db`.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -786,22 +786,29 @@ async fn start_sync_v2_session_with_queries(
             }
         }
         Err(err) => {
-            let reason = err
-                .downcast_ref::<crate::session::SessionError>()
-                .filter(|se| matches!(se.code, 211 | 1034))
-                .map_or(SyncFailureReason::SocketClosed, |se| {
-                    SyncFailureReason::ProtocolError(
-                        se.code.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-                    )
-                });
             let diag = format!("V2 WS & HTTP cmd 12888 đều thất bại: {err}");
             crate::logger::log_sync(&diag);
             SyncSessionRegistry::global().remove_session(&sync_id);
             clear_sync_v2_conv_session(&sync_id);
             set_active_v2_sync_id(None);
-            V2StartOutcome::InstantFallbackV1 {
-                reason,
-                diagnostic: diag,
+            if let Some(se) = err.downcast_ref::<crate::session::SessionError>() {
+                let code = se.code.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                if matches!(se.code, 211 | 1034) {
+                    V2StartOutcome::InstantFallbackV1 {
+                        reason: SyncFailureReason::ProtocolError(code),
+                        diagnostic: diag,
+                    }
+                } else {
+                    V2StartOutcome::Failed {
+                        reason: SyncFailureReason::ProtocolError(code),
+                        diagnostic: diag,
+                    }
+                }
+            } else {
+                V2StartOutcome::InstantFallbackV1 {
+                    reason: SyncFailureReason::SocketClosed,
+                    diagnostic: diag,
+                }
             }
         }
     }
@@ -1035,8 +1042,11 @@ async fn resolve_discovered_conversations(
         if raw.is_empty() {
             continue;
         }
-        let is_group = rec.conv_type == 2 || raw.starts_with('g');
-        let bare = raw.strip_prefix('g').unwrap_or(raw);
+        let is_group = rec.conv_type == 2 || raw.starts_with("group_") || raw.starts_with('g');
+        let bare = raw
+            .strip_prefix("group_")
+            .or_else(|| raw.strip_prefix('g'))
+            .unwrap_or(raw);
         if is_global_noised_id(bare) {
             if !global_uids.iter().any(|x| x == bare) {
                 global_uids.push(bare.to_string());
@@ -1094,7 +1104,11 @@ async fn resolve_discovered_conversations(
         if !seen_threads.insert(norm.thread_id.clone()) {
             continue;
         }
-        let raw_bare = rec.conv_id.trim().strip_prefix('g').unwrap_or(rec.conv_id.trim());
+        let trimmed_conv = rec.conv_id.trim();
+        let raw_bare = trimmed_conv
+            .strip_prefix("group_")
+            .or_else(|| trimmed_conv.strip_prefix('g'))
+            .unwrap_or(trimmed_conv);
         let partition = if norm.is_group {
             format!("group/{raw_bare}")
         } else {

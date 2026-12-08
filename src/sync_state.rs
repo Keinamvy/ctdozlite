@@ -664,12 +664,14 @@ impl SyncV2SessionState {
             return;
         }
         self.step = SyncSessionStep::Requested;
-        if self.options.connect_timeout_ms > 0 {
-            self.batch_timer
-                .start_at(BatchWaitKind::Connect, self.options.connect_timeout_ms, now);
-        } else {
-            self.batch_timer
-                .start_at(BatchWaitKind::Batch, self.options.batch_timeout_ms, now);
+        if self.batch_timer.active_kind().is_none() {
+            if self.options.connect_timeout_ms > 0 {
+                self.batch_timer
+                    .start_at(BatchWaitKind::Connect, self.options.connect_timeout_ms, now);
+            } else {
+                self.batch_timer
+                    .start_at(BatchWaitKind::Batch, self.options.batch_timeout_ms, now);
+            }
         }
         self.broadcast_snapshot();
     }
@@ -926,7 +928,14 @@ impl SyncV2SessionState {
                         return false;
                     }
                 }
-                self.step = SyncSessionStep::Preparing;
+                if matches!(
+                    self.step,
+                    SyncSessionStep::Idle
+                        | SyncSessionStep::Requested
+                        | SyncSessionStep::WaitingConfirm
+                ) {
+                    self.step = SyncSessionStep::Preparing;
+                }
                 self.mobile_idle = false;
                 self.batch_timer
                     .start_at(BatchWaitKind::Batch, self.options.batch_timeout_ms, now);
@@ -1016,6 +1025,9 @@ impl SyncV2SessionState {
                 if sync_id != &self.sync_id {
                     return false;
                 }
+                if !matches!(*batch_type, BATCH_TYPE_METADATA_EMBEDDED | BATCH_TYPE_MESSAGE) {
+                    return true;
+                }
                 self.mobile_idle = false;
                 let batch_idx = match idx {
                     Some(explicit) => {
@@ -1067,9 +1079,15 @@ impl SyncV2SessionState {
                     },
                 );
                 if *is_last {
-                    self.total_batches = Some(match idx {
+                    let candidate = match idx {
                         Some(explicit) => explicit.saturating_add(1),
                         None => self.responsed_batch_ids.len().min(u32::MAX as usize) as u32,
+                    };
+                    self.total_batches = Some(match idx {
+                        Some(_) => candidate,
+                        None => self
+                            .total_batches
+                            .map_or(candidate, |existing| existing.max(candidate)),
                     });
                 }
                 if self.is_fulfilled() {

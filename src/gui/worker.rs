@@ -53,9 +53,18 @@ async fn process_sync_v2_msg_batch(
                 "📥 Đã giải mã {total} tin nhắn (+{count} tin) từ điện thoại…"
             );
             if session_matches_active(s) {
+                let epoch = crate::account_manager::account_epoch();
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(fin));
                 let updated = crate::chat::load_threads_cache_for(uin);
-                let _ = gui_tx.send(GuiEvent::ThreadsUpdated(updated));
+                if session_matches_active(s)
+                    && crate::account_manager::account_epoch() == epoch
+                {
+                    let _ = gui_tx.send(GuiEvent::SyncThreadsUpdated {
+                        account: uin.to_string(),
+                        epoch,
+                        threads: updated,
+                    });
+                }
             }
         }
         Err(e) => {
@@ -127,6 +136,7 @@ pub(super) async fn handle_mobile_sync_controls(
             idx,
             ..
         } => (2u8, idx.unwrap_or(u32::MAX)),
+        SyncControlEventV2::SyncV2EmptyDone { .. } => (3u8, u32::MAX),
         _ => (1u8, 0u32),
     });
 
@@ -272,6 +282,7 @@ pub(super) async fn handle_mobile_sync_controls(
                     ctx.request_repaint();
                 }
 
+                let v1_guard = crate::history_sync::SyncV2InflightGuard::enter();
                 let checksum_opt = (!checksum.trim().is_empty()).then_some(checksum.as_str());
                 match crate::history_sync::import_mobile_backup_container_with_checksum(
                     &s,
@@ -282,13 +293,22 @@ pub(super) async fn handle_mobile_sync_controls(
                 .await
                 {
                     Ok(count) => {
-                        let total = crate::history_sync::add_sync_v2_imported_count(count);
+                        let total = v1_guard.record_imported(count);
                         let note = format!("🎉 Đã giải mã & đồng bộ thành công {total} tin nhắn từ điện thoại vào ứng dụng!");
                         crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
                         if session_matches_active(&s) {
+                            let epoch = crate::account_manager::account_epoch();
                             let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
                             let updated = crate::chat::load_threads_cache_for(&uin);
-                            let _ = gui_tx.send(GuiEvent::ThreadsUpdated(updated));
+                            if session_matches_active(&s)
+                                && crate::account_manager::account_epoch() == epoch
+                            {
+                                let _ = gui_tx.send(GuiEvent::SyncThreadsUpdated {
+                                    account: uin.clone(),
+                                    epoch,
+                                    threads: updated,
+                                });
+                            }
                         }
                     }
                     Err(e) => {
@@ -353,11 +373,20 @@ pub(super) async fn handle_mobile_sync_controls(
                             if embedded_imported > 0 {
                                 let total = inflight.record_imported(embedded_imported);
                                 if session_matches_active(&s) {
+                                    let epoch = crate::account_manager::account_epoch();
                                     let updated = crate::chat::load_threads_cache_for(&uin);
-                                    let _ = gui_tx.send(GuiEvent::ThreadsUpdated(updated));
-                                    let _ = gui_tx.send(GuiEvent::StatusUpdate(format!(
-                                        "📥 Đã giải mã {total} tin nhắn (+{embedded_imported} tin từ gói khóa phiên)…"
-                                    )));
+                                    if session_matches_active(&s)
+                                        && crate::account_manager::account_epoch() == epoch
+                                    {
+                                        let _ = gui_tx.send(GuiEvent::SyncThreadsUpdated {
+                                            account: uin.clone(),
+                                            epoch,
+                                            threads: updated,
+                                        });
+                                        let _ = gui_tx.send(GuiEvent::StatusUpdate(format!(
+                                            "📥 Đã giải mã {total} tin nhắn (+{embedded_imported} tin từ gói khóa phiên)…"
+                                        )));
+                                    }
                                 }
                             } else if session_matches_active(&s) {
                                 let _ = gui_tx.send(GuiEvent::StatusUpdate(
