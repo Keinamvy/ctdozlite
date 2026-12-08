@@ -1300,6 +1300,7 @@ where
                 (&preview_queries, chat::SYNC2_PRIORITY_HIGH, 0.22),
                 (&full_queries, chat::SYNC2_PRIORITY_NORMAL, 0.32),
             ];
+            let mut consecutive_chunk_timeouts = 0u8;
             'v2_stages: for (stage_queries, priority, base_prog) in stages {
                 if stage_queries.is_empty() {
                     continue;
@@ -1337,6 +1338,7 @@ where
                             {
                                 V2SessionWaitOutcome::Fulfilled => {
                                     protocol = PhoneSyncProtocol::V2;
+                                    consecutive_chunk_timeouts = 0;
                                 }
                                 V2SessionWaitOutcome::Cancelled => {
                                     failure_reason = Some(SyncFailureReason::UserCancelled);
@@ -1352,6 +1354,20 @@ where
                                     break 'v2_stages;
                                 }
                                 V2SessionWaitOutcome::Failed { reason, diagnostic } => {
+                                    if reason == SyncFailureReason::BatchTimeout
+                                        && protocol == PhoneSyncProtocol::V2
+                                        && consecutive_chunk_timeouts < 2
+                                    {
+                                        consecutive_chunk_timeouts += 1;
+                                        warnings.push(diagnostic);
+                                        continue;
+                                    }
+                                    if reason == SyncFailureReason::BatchTimeout
+                                        && sync_v2_imported_count() > 0
+                                    {
+                                        warnings.push(diagnostic);
+                                        break 'v2_stages;
+                                    }
                                     failure_reason = Some(reason);
                                     phone_error_summary = Some(diagnostic.clone());
                                     set_last_phone_sync_error(Some(diagnostic.clone()));
