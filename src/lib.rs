@@ -35,6 +35,8 @@ pub mod single_instance;
 pub mod socket;
 pub mod storage_manager;
 pub mod store;
+/// Pure Sync V2 protobuf decoder, message/conversation normalizer, and bounded decompression.
+pub mod sync_proto;
 pub mod group_llm;
 pub mod group_stats;
 pub mod group_watch;
