@@ -3551,25 +3551,48 @@ impl ZaloGuiApp {
         }
     }
 
-    /// Ask the worker to save a photo/video into the OS Downloads folder, ignoring repeat
-    /// clicks while the same URL is still being saved.
+    /// Ask the worker to save a photo/video into the configured download directory, ignoring
+    /// repeat clicks while the same URL is still being saved.
     pub(super) fn save_media(&mut self, url: String, file_name: String) {
-        if self.saving_media.contains(&url) {
-            self.show_toast("⏳ Đang tải, vui lòng chờ…");
+        self.save_media_with_cache(url, file_name, None);
+    }
+
+    /// Ask the worker to save a photo/video into the configured download directory, reusing
+    /// `cached_path` when available so playback caches are copied off the UI thread.
+    pub(super) fn save_media_with_cache(
+        &mut self,
+        url: String,
+        file_name: String,
+        cached_path: Option<std::path::PathBuf>,
+    ) {
+        let track_key = if url.is_empty() {
+            cached_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        } else {
+            url.clone()
+        };
+        if !track_key.is_empty() && self.saving_media.contains(&track_key) {
+            self.show_toast("Đang tải, vui lòng chờ…");
             return;
         }
         if WORKER_TX.get().is_some_and(|tx| {
             tx.send(WorkerCmd::SaveMedia {
-                url: url.clone(),
+                url: track_key.clone(),
                 file_name,
+                download_dir: self.settings.download_dir.clone(),
+                cached_path,
                 backup_scope: backup_media_scope(),
             })
             .is_ok()
         }) {
-            self.saving_media.insert(url);
-            self.show_toast("⏳ Đang tải về thư mục Downloads…");
+            if !track_key.is_empty() {
+                self.saving_media.insert(track_key);
+            }
+            self.show_toast("Đang lưu tập tin về máy…");
         } else {
-            self.show_toast("⚠️ Không thể khởi động tác vụ lưu tệp");
+            self.show_toast("Không thể khởi động tác vụ lưu tập tin");
         }
     }
 
@@ -7084,14 +7107,12 @@ impl ZaloGuiApp {
                 },
                 GuiEvent::MediaSaved { url, result } => {
                     self.saving_media.remove(&url);
-                    // No file-manager pop-up here: Downloads is usually large and slow to open,
-                    // and the user stays in the chat; the toast carries the path instead.
                     match result {
                         Ok((fname, path)) => self.show_toast_with_reveal(
-                            format!("✅ Đã lưu \"{fname}\" vào thư mục Downloads"),
+                            format!("Đã lưu \"{fname}\" tại {path}"),
                             path,
                         ),
-                        Err(e) => self.show_toast(format!("⚠️ Lỗi tải về: {e}")),
+                        Err(e) => self.show_toast(format!("Lỗi tải về: {e}")),
                     }
                 }
                 GuiEvent::DocPreviewReady { msg_id, text } => {

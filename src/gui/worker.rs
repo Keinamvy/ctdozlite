@@ -775,12 +775,15 @@ pub enum WorkerCmd {
         download_dir: String,
         backup_scope: std::sync::Arc<BackupMediaScope>,
     },
-    /// Save a photo or video into the OS user's Downloads folder
-    /// ([`crate::account_manager::os_downloads_dir`]); answered with `GuiEvent::MediaSaved`.
+    /// Save a photo or video into the configured user download directory
+    /// (falling back to [`crate::account_manager::os_downloads_dir`]);
+    /// answered with `GuiEvent::MediaSaved`.
     SaveMedia {
         url: String,
         /// Display name or title; used as the file name when it looks like one.
         file_name: String,
+        download_dir: String,
+        cached_path: Option<std::path::PathBuf>,
         backup_scope: std::sync::Arc<BackupMediaScope>,
     },
     /// Tải bytes tài liệu (giới hạn 10MB) + trích text xem trước trong app.
@@ -7470,12 +7473,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let tx = gui_tx.clone();
                                 let ctx = egui_ctx.clone();
                                 tokio::task::spawn_blocking(move || {
-                                    let dir = if download_dir.trim().is_empty() {
-                                        std::path::Path::new("downloads")
-                                    } else {
-                                        std::path::Path::new(download_dir.trim())
-                                    };
-                                    let result = save_backup_media(&backup_scope, &id, &file_name, dir);
+                                    let result =
+                                        crate::storage_manager::ensure_writable_download_dir(
+                                            &download_dir,
+                                        )
+                                        .and_then(|dir| {
+                                            save_backup_media(&backup_scope, &id, &file_name, &dir)
+                                        });
                                     let _ = tx.send(GuiEvent::FileDownloaded(result));
                                     ctx.request_repaint();
                                 });
@@ -7485,44 +7489,139 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
-                                let (client, uin) = {
-                                    let s = session_clone.lock().await;
-                                    (
-                                        s.http.clone(),
-                                        s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default(),
-                                    )
-                                };
+                                let client = session_clone.lock().await.http.clone();
                                 let res = download_attachment_with_original_name(
                                     &client,
                                     &url,
                                     &file_name,
                                     &download_dir,
-                                    &uin,
                                 )
                                 .await;
                                 let _ = gui_tx_clone.send(GuiEvent::FileDownloaded(res));
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::SaveMedia { url, file_name, backup_scope } => {
-                            if let Some(id) = url.strip_prefix("backup-media:").map(str::to_owned) {
-                                let tx = gui_tx.clone();
-                                let ctx = egui_ctx.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    let dir = crate::account_manager::os_downloads_dir();
-                                    let result = save_backup_media(&backup_scope, &id, &file_name, &dir);
-                                    let _ = tx.send(GuiEvent::MediaSaved { url, result });
-                                    ctx.request_repaint();
-                                });
-                                continue;
-                            }
+                        WorkerCmd::SaveMedia {
+                            url,
+                            file_name,
+                            download_dir,
+                            cached_path,
+                            backup_scope,
+                        } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
+                                if let Some(src_path) = cached_path {
+                                    let dl_dir = download_dir.clone();
+                                    let fname = file_name.clone();
+                                    let media_url = url.clone();
+                                    let cached_copy = tokio::task::spawn_blocking(move || {
+                                        if !src_path.is_file() {
+                                            return Ok(None);
+                                        }
+                                        let content_type = src_path
+                                            .extension()
+                                            .and_then(|e| e.to_str())
+                                            .map(|e| match e.to_ascii_lowercase().as_str() {
+                                                "mp4" | "m4v" => "video/mp4",
+                                                "mov" => "video/quicktime",
+                                                "webm" => "video/webm",
+                                                "jpg" | "jpeg" => "image/jpeg",
+                                                "png" => "image/png",
+                                                "webp" => "image/webp",
+                                                "gif" => "image/gif",
+                                                "bmp" => "image/bmp",
+                                                "heic" => "image/heic",
+                                                _ => "video/mp4",
+                                            })
+                                            .unwrap_or("video/mp4");
+                                        let url_hint = if media_url.starts_with("http://")
+                                            || media_url.starts_with("https://")
+                                        {
+                                            media_url.as_str()
+                                        } else {
+                                            ""
+                                        };
+                                        let clean_name =
+                                            crate::storage_manager::sanitize_media_file_name(
+                                                &fname,
+                                                url_hint,
+                                                content_type,
+                                                crate::login::unix_now(),
+                                            );
+                                        crate::storage_manager::copy_file_to_user_download_dir(
+                                            &src_path,
+                                            &dl_dir,
+                                            &clean_name,
+                                        )
+                                        .map(Some)
+                                    })
+                                    .await
+                                    .map_err(|e| format!("Lỗi tác vụ lưu tập tin: {e}"))
+                                    .and_then(|r| r);
+
+                                    match cached_copy {
+                                        Ok(Some(saved)) => {
+                                            let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
+                                                url,
+                                                result: Ok(saved),
+                                            });
+                                            ctx_clone.request_repaint();
+                                            return;
+                                        }
+                                        Err(e) => {
+                                            let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
+                                                url,
+                                                result: Err(e),
+                                            });
+                                            ctx_clone.request_repaint();
+                                            return;
+                                        }
+                                        Ok(None) => {
+                                            if !(url.starts_with("http://")
+                                                || url.starts_with("https://")
+                                                || url.starts_with("backup-media:"))
+                                            {
+                                                let _ = gui_tx_clone.send(GuiEvent::MediaSaved {
+                                                    url,
+                                                    result: Err(
+                                                        "Không tìm thấy tập tin video trong bộ nhớ đệm"
+                                                            .to_string(),
+                                                    ),
+                                                });
+                                                ctx_clone.request_repaint();
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(id) =
+                                    url.strip_prefix("backup-media:").map(str::to_owned)
+                                {
+                                    let result = tokio::task::spawn_blocking(move || {
+                                        crate::storage_manager::ensure_writable_download_dir(
+                                            &download_dir,
+                                        )
+                                        .and_then(|dir| {
+                                            save_backup_media(&backup_scope, &id, &file_name, &dir)
+                                        })
+                                    })
+                                    .await
+                                    .map_err(|e| format!("Lỗi tác vụ lưu tập tin: {e}"))
+                                    .and_then(|r| r);
+                                    let _ = gui_tx_clone.send(GuiEvent::MediaSaved { url, result });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
                                 let client = session_clone.lock().await.http.clone();
-                                let result =
-                                    save_media_to_downloads(&client, &url, &file_name).await;
+                                let result = save_media_to_downloads(
+                                    &client,
+                                    &url,
+                                    &file_name,
+                                    &download_dir,
+                                )
+                                .await;
                                 let _ = gui_tx_clone.send(GuiEvent::MediaSaved { url, result });
                                 ctx_clone.request_repaint();
                             });
@@ -8096,15 +8195,22 @@ pub(crate) async fn stream_response_to_unique_file(
 }
 
 /// Download a Zalo file attachment (`share.file` / `chat.file` / `/renewMedia`) and save it
-/// inside `download_dir/<account_uin>` using the sender's original filename instead of
-/// `renewMedia.doc` (#74), streaming directly to disk without buffering the whole file in RAM.
+/// directly inside the resolved user download directory using the sender's original filename
+/// instead of `renewMedia.doc` (#74), streaming directly to disk without buffering the whole
+/// file in RAM.
 async fn download_attachment_with_original_name(
     client: &reqwest::Client,
     url: &str,
     file_name: &str,
     download_dir: &str,
-    account_uin: &str,
 ) -> Result<(String, String), String> {
+    let dl_dir = download_dir.to_owned();
+    let target_dir = tokio::task::spawn_blocking(move || {
+        crate::storage_manager::ensure_writable_download_dir(&dl_dir)
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ kiểm tra thư mục tải về: {e}"))??;
+
     let clean_name = crate::chat::resolve_attachment_file_name(Some(file_name), file_name, url);
     let mut resp = client
         .get(url)
@@ -8115,22 +8221,26 @@ async fn download_attachment_with_original_name(
         return Err(format!("Máy chủ trả về mã HTTP {}", resp.status()));
     }
 
-    let _ = download_dir;
-    let category = crate::storage_manager::MediaCategory::from_filename(&clean_name);
-    let target_dir = crate::storage_manager::ensure_media_category_dir(account_uin, category);
-
     let (final_name, dest_path) =
         stream_response_to_unique_file(&mut resp, target_dir, clean_name).await?;
     Ok((final_name, dest_path.display().to_string()))
 }
 
-/// Download a photo or video and save it straight into the OS Downloads folder (no
-/// per-account subfolder), streaming directly to disk so large videos do not spike RAM.
+/// Download a photo or video and save it directly into the resolved user download directory,
+/// streaming directly to disk so large videos do not spike RAM.
 async fn save_media_to_downloads(
     client: &reqwest::Client,
     url: &str,
     hint: &str,
+    download_dir: &str,
 ) -> Result<(String, String), String> {
+    let dl_dir = download_dir.to_owned();
+    let target_dir = tokio::task::spawn_blocking(move || {
+        crate::storage_manager::ensure_writable_download_dir(&dl_dir)
+    })
+    .await
+    .map_err(|e| format!("Lỗi tác vụ kiểm tra thư mục tải về: {e}"))??;
+
     let mut resp = client
         .get(url)
         .send()
@@ -8145,76 +8255,15 @@ async fn save_media_to_downloads(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    let name = media_file_name(hint, url, &content_type, crate::login::unix_now());
-    let uin = crate::account_manager::active_uin();
-    let category = crate::storage_manager::MediaCategory::from_filename(&name);
-    let media_dir = crate::storage_manager::ensure_media_category_dir(&uin, category);
-    let target_dir = crate::account_manager::os_downloads_dir();
+    let name = crate::storage_manager::sanitize_media_file_name(
+        hint,
+        url,
+        &content_type,
+        crate::login::unix_now(),
+    );
     let (final_name, dest_path) =
-        stream_response_to_unique_file(&mut resp, target_dir, name.clone()).await?;
-    let copy_src = dest_path.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        let media_copy = media_dir.join(&name);
-        if !media_copy.exists() {
-            let _ = std::fs::copy(&copy_src, &media_copy);
-        }
-    })
-    .await;
+        stream_response_to_unique_file(&mut resp, target_dir, name).await?;
     Ok((final_name, dest_path.display().to_string()))
-}
-
-const MEDIA_EXTENSIONS: [&str; 12] = [
-    "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "mp4", "mov", "webm", "mkv", "m4v",
-];
-
-/// Pick a safe file name for saved media: the hint when it already carries a media extension,
-/// else the URL's last path segment, else `zalo_<ts>`; the extension comes from the
-/// `Content-Type` when neither source has one.
-fn media_file_name(hint: &str, url: &str, content_type: &str, ts: i64) -> String {
-    fn media_ext(name: &str) -> Option<&str> {
-        let (stem, ext) = name.rsplit_once('.')?;
-        (!stem.is_empty() && MEDIA_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
-            .then_some(ext)
-    }
-    fn sanitize(name: &str) -> String {
-        let cleaned: String = name
-            .chars()
-            .map(|c| match c {
-                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-                c if c.is_control() => '_',
-                c => c,
-            })
-            .collect();
-        cleaned.trim().trim_matches('.').to_string()
-    }
-
-    let hint = sanitize(hint);
-    if media_ext(&hint).is_some() {
-        return hint;
-    }
-    let path = url.split(['?', '#']).next().unwrap_or_default();
-    let segment = sanitize(path.rsplit('/').next().unwrap_or_default());
-    if media_ext(&segment).is_some() {
-        return segment;
-    }
-    let mime = content_type
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let ext = match mime.as_str() {
-        "image/png" => "png",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "image/bmp" => "bmp",
-        "image/heic" => "heic",
-        "video/quicktime" => "mov",
-        "video/webm" => "webm",
-        m if m.starts_with("video/") => "mp4",
-        _ => "jpg",
-    };
-    format!("zalo_{ts}.{ext}")
 }
 
 /// Download attachment bytes for in-app preview, bounded at 10 MiB (no disk write).
@@ -8632,38 +8681,15 @@ fn save_backup_media(
         name.push('.');
         name.push_str(&extension);
     }
-    std::fs::create_dir_all(dir).map_err(|_| "Không thể tạo thư mục lưu tệp".to_string())?;
-    for suffix in 0..10000u32 {
-        let chosen = if suffix == 0 {
-            name.clone()
-        } else {
-            let path = std::path::Path::new(&name);
-            let stem = path.file_stem().and_then(|x| x.to_str()).unwrap_or("file");
-            match path.extension().and_then(|x| x.to_str()) {
-                Some(ext) => format!("{stem} ({suffix}).{ext}"),
-                None => format!("{stem} ({suffix})"),
-            }
-        };
-        let dest = dir.join(&chosen);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)
-        {
-            Ok(mut file) => {
-                if crate::backup::copy_backup_media(&store, msg_id, &mut file)
-                    .and_then(|_| file.sync_all().map_err(Into::into))
-                    .is_err()
-                {
-                    drop(file);
-                    let _ = std::fs::remove_file(&dest);
-                    return Err("Không thể lưu tệp đã khôi phục".to_string());
-                }
-                return Ok((chosen, dest.to_string_lossy().into_owned()));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return Err("Không thể tạo tệp đích".to_string()),
-        }
+    let (mut file, chosen, dest) =
+        crate::storage_manager::create_unique_file_atomic(dir, &name)?;
+    if crate::backup::copy_backup_media(&store, msg_id, &mut file)
+        .and_then(|_| file.sync_all().map_err(Into::into))
+        .is_err()
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&dest);
+        return Err("Không thể lưu tệp đã khôi phục".to_string());
     }
-    Err("Không thể tìm tên tệp còn trống".to_string())
+    Ok((chosen, dest.to_string_lossy().into_owned()))
 }

@@ -2206,11 +2206,17 @@ impl ZaloGuiApp {
                                                 ui.label(RichText::new("Thư mục lưu file:").color(pal.text_secondary).size(12.2));
                                                 ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
+                                                    let display_dl_dir = crate::storage_manager::resolve_user_download_dir_path(
+                                                        &self.settings.download_dir,
+                                                    )
+                                                    .display()
+                                                    .to_string();
                                                     ui.label(
-                                                        RichText::new(truncate_chars(&self.settings.download_dir, 36))
+                                                        RichText::new(truncate_chars(&display_dl_dir, 36))
                                                             .size(12.0)
                                                             .color(pal.text_muted),
-                                                    );
+                                                    )
+                                                    .on_hover_text(&display_dl_dir);
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                         if settings_btn_secondary(ui, "Thay đổi", pal).clicked() {
                                                             pick_dl_dir = true;
@@ -5351,8 +5357,10 @@ impl ZaloGuiApp {
             }
         }
         if open_dl_dir {
-            let p = std::path::PathBuf::from(&self.settings.download_dir);
-            crate::storage_manager::open_in_file_manager(&p);
+            match crate::storage_manager::ensure_user_download_dir(&self.settings.download_dir) {
+                Ok(dir) => crate::storage_manager::open_in_file_manager(&dir),
+                Err(e) => self.show_toast(e),
+            }
         }
         if pick_storage_root {
             match pick_native_folder_dialog_result("Chọn vị trí lưu trữ dữ liệu Zalo (Media & Bộ nhớ đệm)") {
@@ -10996,7 +11004,7 @@ impl ZaloGuiApp {
                                     if ui
                                         .add(save_btn)
                                         .on_hover_cursor(CursorIcon::PointingHand)
-                                        .on_hover_text("Tải ảnh về máy (thư mục Downloads)")
+                                        .on_hover_text("Tải ảnh về máy")
                                         .clicked()
                                     {
                                         self.save_media(
@@ -11922,30 +11930,14 @@ impl ZaloGuiApp {
                                 if ui
                                     .add(save_btn)
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Lưu video vào thư mục Downloads")
+                                    .on_hover_text("Lưu video về máy")
                                     .clicked()
                                 {
-                                    let download_dir = crate::account_manager::os_downloads_dir();
-                                    let _ = std::fs::create_dir_all(&download_dir);
-                                    let dest_name = if viewer.title.ends_with(".mp4") {
-                                        viewer.title.clone()
-                                    } else {
-                                        format!("zlite_video_{}.mp4", crate::login::unix_now())
-                                    };
-                                    let dest_path = download_dir.join(dest_name);
-
-                                    if let Some(ref cp) = viewer.cached_path {
-                                        if std::fs::copy(cp, &dest_path).is_ok() {
-                                            self.show_toast(format!(
-                                                "Đã lưu video vào {}",
-                                                dest_path.display()
-                                            ));
-                                        } else {
-                                            self.show_toast("Lỗi khi lưu video vào máy");
-                                        }
-                                    } else {
-                                        self.save_media(viewer.url.clone(), viewer.title.clone());
-                                    }
+                                    self.save_media_with_cache(
+                                        viewer.url.clone(),
+                                        viewer.title.clone(),
+                                        viewer.cached_path.clone(),
+                                    );
                                 }
 
                                 if !viewer.url.is_empty() {
