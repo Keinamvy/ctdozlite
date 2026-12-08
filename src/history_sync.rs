@@ -1153,7 +1153,6 @@ where
         .unwrap_or_default()
         .to_string();
     let pub_key = generate_sync_public_key_for(&uin);
-    let before_total: usize = threads.iter().map(|t| t.messages.len()).sum();
     let mut warnings = Vec::new();
     let mut protocol = PhoneSyncProtocol::CloudOnly;
     let mut conversations_discovered = 0usize;
@@ -1832,10 +1831,9 @@ where
     chat::resolve_thread_names(s, threads).await;
     chat::deduplicate_threads(threads, None);
     chat::save_threads_cache_for(&uin_str, threads);
-    let after_total: usize = threads.iter().map(|t| t.messages.len()).sum();
     let phone_added = committed_phone_imports_for_run(send_phone_prompt);
     let cloud_added = db_added;
-    let added = (cloud_added + phone_added).max(after_total.saturating_sub(before_total));
+    let added = cloud_added + phone_added;
     let active_threads = threads.iter().filter(|t| !t.messages.is_empty()).count();
     let final_msg = if !warnings.is_empty() {
         format!(
@@ -2760,6 +2758,7 @@ pub(crate) async fn import_sync_v2_meta_for_session(
     let origin_uin = uin.clone();
     let origin_epoch = crate::account_manager::account_epoch();
     let origin_reset_gen = current_v2_session_generation();
+    let origin_convs_gen = discovered_convs_generation();
     let my_name = s
         .login
         .as_ref()
@@ -2827,17 +2826,23 @@ pub(crate) async fn import_sync_v2_meta_for_session(
                 }
             });
             if !convs.is_empty() {
-                record_discovered_conversations(sid, convs);
+                record_discovered_conversations(
+                    sid,
+                    origin_convs_gen,
+                    &origin_uin,
+                    origin_epoch,
+                    convs,
+                );
             }
         }
-    } else {
-        let _ = publish_v2_session_if_current(
-            &origin_uin,
-            origin_epoch,
-            origin_reset_gen,
-            None,
-            &encoded_record,
-        );
+    } else if !publish_v2_session_if_current(
+        &origin_uin,
+        origin_epoch,
+        origin_reset_gen,
+        None,
+        &encoded_record,
+    ) {
+        anyhow::bail!("sync V2 session record was not published; active account changed during import");
     }
     Ok((meta, imported))
 }
@@ -3165,8 +3170,8 @@ static SYNC_V2_CONV_SESSION_IDS: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
 static SYNC_V2_DISCOVERED_CONVS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, Vec<Sync2ConversationRecord>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    std::sync::Mutex<(u64, std::collections::HashMap<String, Vec<Sync2ConversationRecord>>)>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new((0, std::collections::HashMap::new())));
 
 static PENDING_SYNC_MEDIA_ACTIONS: std::sync::LazyLock<
     std::sync::Mutex<Vec<serde_json::Value>>,
@@ -3208,19 +3213,41 @@ fn is_sync_v2_conv_session(sync_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn record_discovered_conversations(sync_id: &str, convs: Vec<Sync2ConversationRecord>) {
+fn discovered_convs_generation() -> u64 {
+    SYNC_V2_DISCOVERED_CONVS
+        .lock()
+        .map(|state| state.0)
+        .unwrap_or(0)
+}
+
+fn record_discovered_conversations(
+    sync_id: &str,
+    origin_convs_gen: u64,
+    origin_uin: &str,
+    origin_epoch: u64,
+    convs: Vec<Sync2ConversationRecord>,
+) {
     if convs.is_empty() {
         return;
     }
-    if let Ok(mut map) = SYNC_V2_DISCOVERED_CONVS.lock() {
-        map.entry(sync_id.to_string()).or_default().extend(convs);
+    if let Ok(mut state) = SYNC_V2_DISCOVERED_CONVS.lock() {
+        if state.0 != origin_convs_gen {
+            return;
+        }
+        let account_still_active = (origin_uin.is_empty()
+            || crate::account_manager::active_uin() == origin_uin)
+            && crate::account_manager::account_epoch() == origin_epoch;
+        if !account_still_active {
+            return;
+        }
+        state.1.entry(sync_id.to_string()).or_default().extend(convs);
     }
 }
 
 fn take_discovered_conversations(sync_id: &str) -> Vec<Sync2ConversationRecord> {
     SYNC_V2_DISCOVERED_CONVS
         .lock()
-        .map(|mut map| map.remove(sync_id).unwrap_or_default())
+        .map(|mut state| state.1.remove(sync_id).unwrap_or_default())
         .unwrap_or_default()
 }
 
@@ -3283,8 +3310,9 @@ pub fn reset_for_account_switch() {
     if let Ok(mut set) = SYNC_V2_CONV_SESSION_IDS.lock() {
         set.clear();
     }
-    if let Ok(mut map) = SYNC_V2_DISCOVERED_CONVS.lock() {
-        map.clear();
+    if let Ok(mut state) = SYNC_V2_DISCOVERED_CONVS.lock() {
+        state.0 = state.0.wrapping_add(1);
+        state.1.clear();
     }
     if let Ok(mut list) = PENDING_SYNC_MEDIA_ACTIONS.lock() {
         list.clear();
@@ -3598,6 +3626,9 @@ pub(crate) async fn import_sync_v2_messages_inner(
 
     let bytes = download_sync_v2_blob(s, url).await?;
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+    let origin_uin = uin.clone();
+    let origin_epoch = crate::account_manager::account_epoch();
+    let origin_convs_gen = discovered_convs_generation();
     let my_name = s
         .login
         .as_ref()
@@ -3631,7 +3662,13 @@ pub(crate) async fn import_sync_v2_messages_inner(
 
     if let Some(sid) = sync_id {
         if !convs.is_empty() {
-            record_discovered_conversations(sid, convs);
+            record_discovered_conversations(
+                sid,
+                origin_convs_gen,
+                &origin_uin,
+                origin_epoch,
+                convs,
+            );
         }
         if imported > 0 {
             let _ = SyncSessionRegistry::global()

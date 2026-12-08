@@ -746,23 +746,26 @@ fn phone_sync_completion_message_and_failure_labels_cover_all_outcomes() {
     assert!(msg_cloud_fail.contains("Mất kết nối máy chủ"));
 }
 
+static SYNC_GLOBAL_STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
-fn publish_v2_session_is_atomic_against_reset_and_cloud_cancel_excludes_prior_counts() {
+fn publish_v2_session_rejects_stale_reset_and_account_switch() {
+    let _guard = SYNC_GLOBAL_STATE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use zalo_rust::account_manager::{account_epoch, set_active_uin};
     use zalo_rust::history_sync::{
-        add_sync_v2_imported_count, committed_phone_imports_for_run,
         current_v2_session_generation, has_current_v2_session, publish_v2_session_if_current,
         reset_for_account_switch,
     };
 
-    // 1) Synchronized publication rejects stale writes after reset_for_account_switch()
-    //    for both legacy (sync_id = None) and typed (sync_id = Some) paths.
+    // Synchronized publication rejects stale writes after reset_for_account_switch()
+    // for both legacy (sync_id = None) and typed (sync_id = Some) paths.
     set_active_uin("test_acct_a");
     reset_for_account_switch();
     let origin_epoch = account_epoch();
     let origin_gen = current_v2_session_generation();
 
-    // Concurrent reset runs after origin snapshot (simulating interleaving before publish).
     reset_for_account_switch();
     assert!(
         !publish_v2_session_if_current(
@@ -815,8 +818,18 @@ fn publish_v2_session_is_atomic_against_reset_and_cloud_cancel_excludes_prior_co
         b"fresh_record",
     ));
     assert!(has_current_v2_session());
+    reset_for_account_switch();
+}
 
-    // 2) No-prompt (CloudOnly) cancellation/completion must not leak prior prompted phone count.
+#[test]
+fn committed_phone_imports_for_run_excludes_prior_counts_on_cloud_only() {
+    let _guard = SYNC_GLOBAL_STATE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    use zalo_rust::history_sync::{
+        add_sync_v2_imported_count, committed_phone_imports_for_run, reset_for_account_switch,
+    };
+
     reset_for_account_switch();
     let _ = add_sync_v2_imported_count(42);
     assert_eq!(committed_phone_imports_for_run(true), 42);

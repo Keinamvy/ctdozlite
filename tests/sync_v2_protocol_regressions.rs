@@ -1316,8 +1316,12 @@ fn v1_user_confirm_rejection_stays_none_while_v2_transfer_status_is_always_some(
         }],
         "V2 transfer_status rejection must always emit Some(_) even when syncId is omitted"
     );
+}
 
-    // State machine accepts broadcast Some("") on active V2 session and ignores mismatched IDs.
+#[test]
+fn sync_v2_session_state_routes_empty_sync_id_rejection_and_ignores_mismatch() {
+    use zalo_rust::chat::SyncControlEventV2;
+
     let t0 = Instant::now();
     let mut state = SyncV2SessionState::new(
         "sync-active-v2".to_string(),
