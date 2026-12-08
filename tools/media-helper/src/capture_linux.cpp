@@ -222,7 +222,7 @@ struct PipeWireEnumState {
 void ensure_pipewire_init() {
     static std::once_flag once;
     std::call_once(once, []() {
-        ::pw_init(nullptr, nullptr);
+        pw_init(nullptr, nullptr);
     });
 }
 
@@ -230,7 +230,7 @@ void on_enum_core_done(void* data, uint32_t id, int seq) {
     auto* st = static_cast<PipeWireEnumState*>(data);
     if (id == PW_ID_CORE && seq == st->sync_seq) {
         st->done = true;
-        ::pw_thread_loop_signal(st->loop, false);
+        pw_thread_loop_signal(st->loop, false);
     }
 }
 
@@ -241,7 +241,7 @@ void on_enum_core_error(void* data, uint32_t id, int /*seq*/, int res, const cha
                      res, message ? message : "unknown");
         st->failed = true;
         st->done = true;
-        ::pw_thread_loop_signal(st->loop, false);
+        pw_thread_loop_signal(st->loop, false);
     }
 }
 
@@ -251,25 +251,25 @@ void on_enum_registry_global(void* data, uint32_t /*id*/, uint32_t /*permissions
     if (type == nullptr || props == nullptr || std::strcmp(type, PW_TYPE_INTERFACE_Node) != 0) {
         return;
     }
-    const char* media_class = ::spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+    const char* media_class = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
     if (media_class == nullptr || std::strcmp(media_class, "Video/Source") != 0) {
         return;
     }
 
     PipeWireNodeRecord rec;
-    if (const char* s = ::spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL)) {
+    if (const char* s = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL)) {
         rec.serial = s;
     }
-    if (const char* s = ::spa_dict_lookup(props, PW_KEY_NODE_NAME)) {
+    if (const char* s = spa_dict_lookup(props, PW_KEY_NODE_NAME)) {
         rec.name = s;
     }
-    if (const char* s = ::spa_dict_lookup(props, PW_KEY_NODE_DESCRIPTION)) {
+    if (const char* s = spa_dict_lookup(props, PW_KEY_NODE_DESCRIPTION)) {
         rec.description = s;
     }
-    if (const char* s = ::spa_dict_lookup(props, PW_KEY_NODE_NICK)) {
+    if (const char* s = spa_dict_lookup(props, PW_KEY_NODE_NICK)) {
         rec.nick = s;
     }
-    if (const char* s = ::spa_dict_lookup(props, PW_KEY_OBJECT_PATH)) {
+    if (const char* s = spa_dict_lookup(props, PW_KEY_OBJECT_PATH)) {
         rec.object_path = s;
     }
     if (!rec.serial.empty() || !rec.name.empty() || !rec.object_path.empty()) {
@@ -283,61 +283,61 @@ bool probe_pipewire_nodes(std::vector<PipeWireNodeRecord>& out_nodes, bool& daem
     ensure_pipewire_init();
 
     PipeWireEnumState st;
-    st.loop = ::pw_thread_loop_new("czmh-pw-enum", nullptr);
+    st.loop = pw_thread_loop_new("czmh-pw-enum", nullptr);
     if (st.loop == nullptr) {
         return false;
     }
 
-    pw_context* ctx = ::pw_context_new(::pw_thread_loop_get_loop(st.loop), nullptr, 0);
+    pw_context* ctx = pw_context_new(pw_thread_loop_get_loop(st.loop), nullptr, 0);
     if (ctx == nullptr) {
-        ::pw_thread_loop_destroy(st.loop);
+        pw_thread_loop_destroy(st.loop);
         return false;
     }
 
-    if (::pw_thread_loop_start(st.loop) < 0) {
-        ::pw_context_destroy(ctx);
-        ::pw_thread_loop_destroy(st.loop);
+    if (pw_thread_loop_start(st.loop) < 0) {
+        pw_context_destroy(ctx);
+        pw_thread_loop_destroy(st.loop);
         return false;
     }
 
-    ::pw_thread_loop_lock(st.loop);
-    st.core = ::pw_context_connect(ctx, nullptr, 0);
+    pw_thread_loop_lock(st.loop);
+    st.core = pw_context_connect(ctx, nullptr, 0);
     if (st.core != nullptr) {
         daemon_available = true;
         pw_core_events core_events{};
         core_events.version = PW_VERSION_CORE_EVENTS;
         core_events.done = on_enum_core_done;
         core_events.error = on_enum_core_error;
-        ::pw_core_add_listener(st.core, &st.core_listener, &core_events, &st);
+        pw_core_add_listener(st.core, &st.core_listener, &core_events, &st);
 
-        st.registry = ::pw_core_get_registry(st.core, PW_VERSION_REGISTRY, 0);
+        st.registry = pw_core_get_registry(st.core, PW_VERSION_REGISTRY, 0);
         if (st.registry != nullptr) {
             pw_registry_events reg_events{};
             reg_events.version = PW_VERSION_REGISTRY_EVENTS;
             reg_events.global = on_enum_registry_global;
-            ::pw_registry_add_listener(st.registry, &st.registry_listener, &reg_events, &st);
+            pw_registry_add_listener(st.registry, &st.registry_listener, &reg_events, &st);
 
-            st.sync_seq = ::pw_core_sync(st.core, PW_ID_CORE, 0);
+            st.sync_seq = pw_core_sync(st.core, PW_ID_CORE, 0);
             timespec deadline{};
-            ::pw_thread_loop_get_time(st.loop, &deadline, 250 * SPA_NSEC_PER_MSEC);
+            pw_thread_loop_get_time(st.loop, &deadline, 250 * SPA_NSEC_PER_MSEC);
             while (!st.done) {
-                if (::pw_thread_loop_timed_wait_full(st.loop, &deadline) == -ETIMEDOUT) {
+                if (pw_thread_loop_timed_wait_full(st.loop, &deadline) == -ETIMEDOUT) {
                     break;
                 }
             }
-            ::spa_hook_remove(&st.registry_listener);
-            ::pw_proxy_destroy(reinterpret_cast<pw_proxy*>(st.registry));
+            spa_hook_remove(&st.registry_listener);
+            pw_proxy_destroy(reinterpret_cast<pw_proxy*>(st.registry));
             st.registry = nullptr;
         }
-        ::spa_hook_remove(&st.core_listener);
-        ::pw_core_disconnect(st.core);
+        spa_hook_remove(&st.core_listener);
+        pw_core_disconnect(st.core);
         st.core = nullptr;
     }
-    ::pw_thread_loop_unlock(st.loop);
+    pw_thread_loop_unlock(st.loop);
 
-    ::pw_thread_loop_stop(st.loop);
-    ::pw_context_destroy(ctx);
-    ::pw_thread_loop_destroy(st.loop);
+    pw_thread_loop_stop(st.loop);
+    pw_context_destroy(ctx);
+    pw_thread_loop_destroy(st.loop);
 
     if (daemon_available && !st.failed) {
         out_nodes = std::move(st.nodes);
@@ -923,44 +923,44 @@ public:
             target = target.substr(3);
         }
 
-        loop_ = ::pw_thread_loop_new("czmh-pw-cap", nullptr);
+        loop_ = pw_thread_loop_new("czmh-pw-cap", nullptr);
         if (loop_ == nullptr) {
             err = "failed to create PipeWire thread loop";
             return false;
         }
-        ctx_ = ::pw_context_new(::pw_thread_loop_get_loop(loop_), nullptr, 0);
+        ctx_ = pw_context_new(pw_thread_loop_get_loop(loop_), nullptr, 0);
         if (ctx_ == nullptr) {
             err = "failed to create PipeWire context";
             close();
             return false;
         }
-        if (::pw_thread_loop_start(loop_) < 0) {
+        if (pw_thread_loop_start(loop_) < 0) {
             err = "failed to start PipeWire thread loop";
             close();
             return false;
         }
 
-        ::pw_thread_loop_lock(loop_);
-        core_ = ::pw_context_connect(ctx_, nullptr, 0);
+        pw_thread_loop_lock(loop_);
+        core_ = pw_context_connect(ctx_, nullptr, 0);
         if (core_ == nullptr) {
-            ::pw_thread_loop_unlock(loop_);
+            pw_thread_loop_unlock(loop_);
             err = "failed to connect to PipeWire daemon";
             close();
             return false;
         }
 
-        pw_properties* props = ::pw_properties_new(
+        pw_properties* props = pw_properties_new(
             PW_KEY_MEDIA_TYPE, "Video",
             PW_KEY_MEDIA_CATEGORY, "Capture",
             PW_KEY_MEDIA_ROLE, "Camera",
             nullptr);
         if (!target.empty()) {
-            ::pw_properties_set(props, PW_KEY_TARGET_OBJECT, target.c_str());
+            pw_properties_set(props, PW_KEY_TARGET_OBJECT, target.c_str());
         }
 
-        stream_ = ::pw_stream_new(core_, "ctdozlite-camera", props);
+        stream_ = pw_stream_new(core_, "ctdozlite-camera", props);
         if (stream_ == nullptr) {
-            ::pw_thread_loop_unlock(loop_);
+            pw_thread_loop_unlock(loop_);
             err = "failed to create PipeWire stream";
             close();
             return false;
@@ -974,7 +974,7 @@ public:
             ev.process = &PipewireCameraCapture::on_process;
             return ev;
         }();
-        ::pw_stream_add_listener(stream_, &stream_listener_, &kStreamEvents, this);
+        pw_stream_add_listener(stream_, &stream_listener_, &kStreamEvents, this);
 
         uint8_t pod_buf[1024]{};
         spa_pod_builder b{};
@@ -982,48 +982,48 @@ public:
         b.size = sizeof(pod_buf);
 
         spa_pod_frame obj_frame{};
-        ::spa_pod_builder_push_object(&b, &obj_frame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
-        ::spa_pod_builder_prop(&b, SPA_FORMAT_mediaType, 0);
-        ::spa_pod_builder_id(&b, SPA_MEDIA_TYPE_video);
-        ::spa_pod_builder_prop(&b, SPA_FORMAT_mediaSubtype, 0);
-        ::spa_pod_builder_id(&b, SPA_MEDIA_SUBTYPE_raw);
+        spa_pod_builder_push_object(&b, &obj_frame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+        spa_pod_builder_prop(&b, SPA_FORMAT_mediaType, 0);
+        spa_pod_builder_id(&b, SPA_MEDIA_TYPE_video);
+        spa_pod_builder_prop(&b, SPA_FORMAT_mediaSubtype, 0);
+        spa_pod_builder_id(&b, SPA_MEDIA_SUBTYPE_raw);
 
         spa_pod_frame fmt_choice{};
-        ::spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_format, 0);
-        ::spa_pod_builder_push_choice(&b, &fmt_choice, SPA_CHOICE_Enum, 0);
-        ::spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_I420);
-        ::spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_I420);
-        ::spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_YUY2);
-        ::spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_NV12);
-        ::spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_RGB);
-        ::spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_BGR);
-        ::spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_RGBA);
-        ::spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_BGRA);
-        ::spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_RGBx);
-        ::spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_BGRx);
-        ::spa_pod_builder_pop(&b, &fmt_choice);
+        spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_format, 0);
+        spa_pod_builder_push_choice(&b, &fmt_choice, SPA_CHOICE_Enum, 0);
+        spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_I420);
+        spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_I420);
+        spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_YUY2);
+        spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_NV12);
+        spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_RGB);
+        spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_BGR);
+        spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_RGBA);
+        spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_BGRA);
+        spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_RGBx);
+        spa_pod_builder_id(&b, SPA_VIDEO_FORMAT_BGRx);
+        spa_pod_builder_pop(&b, &fmt_choice);
 
         spa_pod_frame size_choice{};
-        ::spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_size, 0);
-        ::spa_pod_builder_push_choice(&b, &size_choice, SPA_CHOICE_Range, 0);
-        ::spa_pod_builder_rectangle(&b, static_cast<uint32_t>(cfg.width), static_cast<uint32_t>(cfg.height));
-        ::spa_pod_builder_rectangle(&b, 16u, 16u);
-        ::spa_pod_builder_rectangle(&b, 1920u, 1080u);
-        ::spa_pod_builder_pop(&b, &size_choice);
+        spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_size, 0);
+        spa_pod_builder_push_choice(&b, &size_choice, SPA_CHOICE_Range, 0);
+        spa_pod_builder_rectangle(&b, static_cast<uint32_t>(cfg.width), static_cast<uint32_t>(cfg.height));
+        spa_pod_builder_rectangle(&b, 16u, 16u);
+        spa_pod_builder_rectangle(&b, 1920u, 1080u);
+        spa_pod_builder_pop(&b, &size_choice);
 
         spa_pod_frame fps_choice{};
-        ::spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_framerate, 0);
-        ::spa_pod_builder_push_choice(&b, &fps_choice, SPA_CHOICE_Range, 0);
-        ::spa_pod_builder_fraction(&b, static_cast<uint32_t>(std::max(1, cfg.fps)), 1u);
-        ::spa_pod_builder_fraction(&b, 1u, 1u);
-        ::spa_pod_builder_fraction(&b, 60u, 1u);
-        ::spa_pod_builder_pop(&b, &fps_choice);
+        spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_framerate, 0);
+        spa_pod_builder_push_choice(&b, &fps_choice, SPA_CHOICE_Range, 0);
+        spa_pod_builder_fraction(&b, static_cast<uint32_t>(std::max(1, cfg.fps)), 1u);
+        spa_pod_builder_fraction(&b, 1u, 1u);
+        spa_pod_builder_fraction(&b, 60u, 1u);
+        spa_pod_builder_pop(&b, &fps_choice);
 
         const spa_pod* params[1] = {
-            static_cast<const spa_pod*>(::spa_pod_builder_pop(&b, &obj_frame))
+            static_cast<const spa_pod*>(spa_pod_builder_pop(&b, &obj_frame))
         };
 
-        const int conn_rc = ::pw_stream_connect(
+        const int conn_rc = pw_stream_connect(
             stream_,
             PW_DIRECTION_INPUT,
             PW_ID_ANY,
@@ -1031,22 +1031,22 @@ public:
             params,
             1);
         if (conn_rc < 0) {
-            ::pw_thread_loop_unlock(loop_);
+            pw_thread_loop_unlock(loop_);
             err = "pw_stream_connect failed";
             close();
             return false;
         }
 
         timespec deadline{};
-        ::pw_thread_loop_get_time(loop_, &deadline, 2000 * SPA_NSEC_PER_MSEC);
+        pw_thread_loop_get_time(loop_, &deadline, 2000 * SPA_NSEC_PER_MSEC);
         while (!stream_ready_ && !stream_failed_) {
-            if (::pw_thread_loop_timed_wait_full(loop_, &deadline) == -ETIMEDOUT) {
+            if (pw_thread_loop_timed_wait_full(loop_, &deadline) == -ETIMEDOUT) {
                 break;
             }
         }
         const bool ok = stream_ready_ && !stream_failed_;
         const std::string err_copy = stream_error_msg_;
-        ::pw_thread_loop_unlock(loop_);
+        pw_thread_loop_unlock(loop_);
 
         if (!ok) {
             err = !err_copy.empty() ? err_copy : "timed out waiting for PipeWire camera stream";
@@ -1100,26 +1100,26 @@ public:
         frame_cv_.notify_all();
 
         if (loop_ != nullptr) {
-            ::pw_thread_loop_lock(loop_);
+            pw_thread_loop_lock(loop_);
             if (stream_ != nullptr) {
-                ::spa_hook_remove(&stream_listener_);
-                ::pw_stream_disconnect(stream_);
-                ::pw_stream_destroy(stream_);
+                spa_hook_remove(&stream_listener_);
+                pw_stream_disconnect(stream_);
+                pw_stream_destroy(stream_);
                 stream_ = nullptr;
             }
             if (core_ != nullptr) {
-                ::pw_core_disconnect(core_);
+                pw_core_disconnect(core_);
                 core_ = nullptr;
             }
-            ::pw_thread_loop_unlock(loop_);
-            ::pw_thread_loop_stop(loop_);
+            pw_thread_loop_unlock(loop_);
+            pw_thread_loop_stop(loop_);
         }
         if (ctx_ != nullptr) {
-            ::pw_context_destroy(ctx_);
+            pw_context_destroy(ctx_);
             ctx_ = nullptr;
         }
         if (loop_ != nullptr) {
-            ::pw_thread_loop_destroy(loop_);
+            pw_thread_loop_destroy(loop_);
             loop_ = nullptr;
         }
         stream_ready_ = false;
@@ -1139,10 +1139,10 @@ private:
                 self->stream_error_msg_ = error != nullptr ? error : "PipeWire stream error";
             }
             self->frame_cv_.notify_all();
-            ::pw_thread_loop_signal(self->loop_, false);
+            pw_thread_loop_signal(self->loop_, false);
         } else if (state == PW_STREAM_STATE_PAUSED || state == PW_STREAM_STATE_STREAMING) {
             self->stream_ready_ = true;
-            ::pw_thread_loop_signal(self->loop_, false);
+            pw_thread_loop_signal(self->loop_, false);
         }
     }
 
@@ -1152,7 +1152,7 @@ private:
             return;
         }
         spa_video_info_raw info{};
-        if (::spa_format_video_raw_parse(param, &info) < 0) {
+        if (spa_format_video_raw_parse(param, &info) < 0) {
             return;
         }
         if (info.size.width == 0 || info.size.height == 0 ||
@@ -1168,14 +1168,14 @@ private:
 
     static void on_process(void* userdata) {
         auto* self = static_cast<PipewireCameraCapture*>(userdata);
-        pw_buffer* b = ::pw_stream_dequeue_buffer(self->stream_);
+        pw_buffer* b = pw_stream_dequeue_buffer(self->stream_);
         if (b == nullptr) {
             return;
         }
         struct QueueGuard {
             pw_stream* s;
             pw_buffer* buf;
-            ~QueueGuard() { ::pw_stream_queue_buffer(s, buf); }
+            ~QueueGuard() { pw_stream_queue_buffer(s, buf); }
         } qguard{self->stream_, b};
 
         if (!self->has_format_ || b->buffer == nullptr || b->buffer->n_datas == 0) {

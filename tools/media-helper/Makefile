@@ -14,7 +14,7 @@ ifeq ($(UNAME_S),Linux)
   PIPEWIRE_CFLAGS := $(shell pkg-config --exists libpipewire-0.3 && echo "-DHAVE_PIPEWIRE=1" && pkg-config --cflags libpipewire-0.3)
   PIPEWIRE_LIBS := $(shell pkg-config --exists libpipewire-0.3 && pkg-config --libs libpipewire-0.3)
   PLATFORM_SRCS := src/capture_linux.cpp src/codec_linux.cpp
-  PLATFORM_CXXFLAGS := $(PIPEWIRE_CFLAGS)
+  PLATFORM_CXXFLAGS := $(PIPEWIRE_CFLAGS) -Wno-pedantic
   PLATFORM_LDFLAGS := -lv4l2 -lv4lconvert -ldl -lpthread $(PIPEWIRE_LIBS)
 else ifeq ($(UNAME_S),Darwin)
   CXX := clang++
