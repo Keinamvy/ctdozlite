@@ -726,7 +726,14 @@ pub fn try_decompress_sync_payload_with_limit(
                     "payload sync gzip vượt quá giới hạn giải nén ({limit} bytes)"
                 ));
             }
-            Err(None) => return Ok(buf.to_vec()),
+            Err(None) => {
+                if buf.len() > max_bytes {
+                    return Err(format!(
+                        "payload sync vượt quá giới hạn kích thước ({max_bytes} bytes)"
+                    ));
+                }
+                return Ok(buf.to_vec());
+            }
         }
     }
     if buf.len() >= 2 && buf[0] == 0x78 {
@@ -739,6 +746,11 @@ pub fn try_decompress_sync_payload_with_limit(
             }
             Err(None) => {}
         }
+    }
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "payload sync vượt quá giới hạn kích thước ({max_bytes} bytes)"
+        ));
     }
     Ok(buf.to_vec())
 }
@@ -2498,16 +2510,15 @@ pub fn normalize_v1_chat_content(
                 raw_meta.insert("duration".into(), dur);
             }
             if let Some(quote_obj) = obj.get("quote").and_then(Value::as_object) {
+                let valid_qid = |v: &Value| match v {
+                    Value::String(s) if !s.is_empty() && s != "0" => Some(s.clone()),
+                    Value::Number(n) if n.as_u64().is_some_and(|x| x > 0) => Some(n.to_string()),
+                    _ => None,
+                };
                 if let Some(qid) = quote_obj
                     .get("globalMsgId")
-                    .or_else(|| quote_obj.get("cliMsgId"))
-                    .and_then(|v| match v {
-                        Value::String(s) if !s.is_empty() && s != "0" => Some(s.clone()),
-                        Value::Number(n) if n.as_u64().is_some_and(|x| x > 0) => {
-                            Some(n.to_string())
-                        }
-                        _ => None,
-                    })
+                    .and_then(valid_qid)
+                    .or_else(|| quote_obj.get("cliMsgId").and_then(valid_qid))
                 {
                     raw_meta.insert("reply_to_id".into(), json!(qid));
                 }

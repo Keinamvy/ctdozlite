@@ -679,7 +679,7 @@ impl SyncV2SessionState {
             return;
         }
         self.batch_timer
-            .start_at(BatchWaitKind::Wakeup, self.options.wakeup_timeout_ms, now);
+            .arm_at(BatchWaitKind::Wakeup, self.options.wakeup_timeout_ms, now);
         self.broadcast_snapshot();
     }
 
@@ -694,9 +694,8 @@ impl SyncV2SessionState {
             return;
         }
         self.session_record = Some(record.clone());
-        let _ = self
-            .session_record_tx
-            .send(SessionRecordWaitState::Ready(record));
+        self.session_record_tx
+            .send_replace(SessionRecordWaitState::Ready(record));
     }
 
     /// Records a session-record failure and transitions the session to `Failed(reason)`.
@@ -704,9 +703,8 @@ impl SyncV2SessionState {
     /// Overrides `Fulfilled` when no session record was ever established (for example, a single
     /// `batchType == 2` notification with `isLast == true` whose metadata decryption failed).
     pub fn fail_session_record(&mut self, reason: SyncFailureReason) {
-        let _ = self
-            .session_record_tx
-            .send(SessionRecordWaitState::Failed(reason.clone()));
+        self.session_record_tx
+            .send_replace(SessionRecordWaitState::Failed(reason.clone()));
         if self.session_record.is_none() && self.step == SyncSessionStep::Fulfilled {
             self.step = SyncSessionStep::Failed(reason.clone());
             self.failure_reason = Some(reason);
@@ -782,9 +780,10 @@ impl SyncV2SessionState {
         self.batch_timer.clear();
         self.mobile_idle = false;
         self.step = SyncSessionStep::Released;
-        let _ = self.session_record_tx.send(SessionRecordWaitState::Failed(
-            SyncFailureReason::UserCancelled,
-        ));
+        self.session_record_tx
+            .send_replace(SessionRecordWaitState::Failed(
+                SyncFailureReason::UserCancelled,
+            ));
         self.broadcast_snapshot();
     }
 
@@ -1141,9 +1140,8 @@ impl SyncV2SessionState {
             *self.session_record_tx.borrow(),
             SessionRecordWaitState::Pending
         ) {
-            let _ = self
-                .session_record_tx
-                .send(SessionRecordWaitState::Failed(reason));
+            self.session_record_tx
+                .send_replace(SessionRecordWaitState::Failed(reason));
         }
     }
 }

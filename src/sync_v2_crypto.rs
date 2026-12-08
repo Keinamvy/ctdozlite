@@ -183,7 +183,7 @@ impl Sync2SessionRecord {
     pub fn decode_proto(bytes: &[u8]) -> Result<Self> {
         let mut pos = 0_usize;
         let mut session_id: Option<[u8; 32]> = None;
-        let mut session_key: Option<[u8; 32]> = None;
+        let mut session_key: Option<Zeroizing<[u8; 32]>> = None;
         let mut session_aad: Option<u64> = None;
         while pos < bytes.len() {
             let tag = read_varint(bytes, &mut pos)?;
@@ -202,7 +202,7 @@ impl Sync2SessionRecord {
                     let arr: [u8; 32] = s
                         .try_into()
                         .map_err(|_| anyhow!("SessionProto invalid session_key length"))?;
-                    session_key = Some(arr);
+                    session_key = Some(Zeroizing::new(arr));
                 }
                 (3, 0) => {
                     session_aad = Some(read_varint(bytes, &mut pos)?);
@@ -213,7 +213,7 @@ impl Sync2SessionRecord {
         Ok(Self {
             session_id: session_id
                 .ok_or_else(|| anyhow!("SessionProto missing session_id"))?,
-            session_key: session_key
+            session_key: *session_key
                 .ok_or_else(|| anyhow!("SessionProto missing session_key"))?,
             session_aad: session_aad
                 .ok_or_else(|| anyhow!("SessionProto missing session_aad"))?,
@@ -738,7 +738,11 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64> {
     while *pos < buf.len() {
         let byte = buf[*pos];
         *pos += 1;
-        res |= u64::from(byte & 0x7F) << shift;
+        let payload = byte & 0x7F;
+        if shift == 63 && payload > 1 {
+            bail!("protobuf varint overflow");
+        }
+        res |= u64::from(payload) << shift;
         if (byte & 0x80) == 0 {
             return Ok(res);
         }

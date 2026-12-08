@@ -7454,8 +7454,28 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
                                 match crate::chat::confirm_sync_msg(&s, &sync_id, confirmed).await {
-                                    Ok(_) => {
-                                        if session_matches_active(&s) {
+                                    Ok(val) => {
+                                        let err_code = val
+                                            .get("error_code")
+                                            .and_then(serde_json::Value::as_i64)
+                                            .unwrap_or(0);
+                                        if err_code != 0 {
+                                            let err_msg = val
+                                                .get("error_message")
+                                                .and_then(serde_json::Value::as_str)
+                                                .unwrap_or("máy chủ từ chối xác nhận");
+                                            crate::logger::log_sync(&format!(
+                                                "confirm_sync_msg rejected: sync={sync_id} code={err_code} msg={err_msg}"
+                                            ));
+                                            if session_matches_active(&s) {
+                                                let _ = gui_tx_clone.send(GuiEvent::StatusUpdate(
+                                                    format!(
+                                                        "⚠️ Xác nhận đồng bộ bị từ chối (mã {err_code}): {err_msg}"
+                                                    ),
+                                                ));
+                                                ctx_clone.request_repaint();
+                                            }
+                                        } else if session_matches_active(&s) {
                                             let note = if confirmed {
                                                 "📲 Đã gửi xác nhận đồng bộ tin nhắn tới máy chủ Zalo…".to_string()
                                             } else {

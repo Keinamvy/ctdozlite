@@ -1177,12 +1177,25 @@ impl ZprotoHost {
 pub use wasm_impl::{ZprotoHost, find_wasm_path};
 
 
-#[derive(Debug)]
 pub struct DecryptedMeta {
     pub session_id: String,
     pub plaintext: Vec<u8>,
     pub sender_identity: String,
     pub session_record: Vec<u8>,
+}
+
+impl std::fmt::Debug for DecryptedMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecryptedMeta")
+            .field("session_id", &self.session_id)
+            .field("plaintext_len", &self.plaintext.len())
+            .field("sender_identity", &self.sender_identity)
+            .field(
+                "session_record",
+                &format!("[REDACTED; {} bytes]", self.session_record.len()),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug)]

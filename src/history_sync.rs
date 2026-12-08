@@ -1528,6 +1528,7 @@ where
                 if confirmed {
                     let finish_deadline = std::time::Instant::now() + Duration::from_secs(180);
                     let mut ok = false;
+                    let mut v1_failed = false;
                     while std::time::Instant::now() < finish_deadline {
                         if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
                             break;
@@ -1537,12 +1538,16 @@ where
                                 ok = true;
                                 protocol = PhoneSyncProtocol::V1;
                                 failure_reason = None;
+                                phone_error_summary = None;
+                                set_last_phone_sync_error(None);
+                                warnings.clear();
                                 on_progress(0.95, st.to_string());
                                 break;
                             } else if st.contains("Lỗi")
                                 || st.contains("Không thể")
                                 || st.contains("thất bại")
                             {
+                                v1_failed = true;
                                 phone_error_summary = Some(st.to_string());
                                 set_last_phone_sync_error(Some(st.to_string()));
                                 on_progress(1.0, st.to_string());
@@ -1554,7 +1559,7 @@ where
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
                     let cancelled = PHONE_SYNC_CANCEL.load(Ordering::Relaxed);
-                    if !ok && !cancelled {
+                    if !ok && !v1_failed && !cancelled {
                         let err = "⚠️ Hết thời gian chờ dữ liệu đồng bộ V1 từ điện thoại".to_string();
                         failure_reason = Some(SyncFailureReason::BatchTimeout);
                         phone_error_summary = Some(err.clone());
@@ -1596,7 +1601,16 @@ where
 
     if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
         let _ = chat::cancel_phone_sync(s, &pub_key).await;
-        return Ok(PhoneSyncReport::default());
+        let committed = sync_v2_imported_count();
+        return Ok(PhoneSyncReport {
+            protocol,
+            added: committed,
+            phone_added: committed,
+            conversations_discovered,
+            failure_reason: Some(SyncFailureReason::UserCancelled),
+            warnings,
+            ..PhoneSyncReport::default()
+        });
     }
 
     // Phase 2: Drain `lp_chat` only when native WebSocket is offline (matches Zalo PC,
@@ -2238,6 +2252,20 @@ pub async fn import_mobile_backup_container_with_checksum(
             raw_key.zeroize();
             let parsed = parsed_res?;
 
+            let mut total_toc_len: usize = 0;
+            for (_, size) in &parsed.toc {
+                let Some(next) = total_toc_len.checked_add(*size) else {
+                    anyhow::bail!("V1 backup TOC entry offset overflow");
+                };
+                if next > parsed.payload.len() {
+                    anyhow::bail!(
+                        "V1 backup TOC exceeds decompressed payload ({next} > {})",
+                        parsed.payload.len()
+                    );
+                }
+                total_toc_len = next;
+            }
+
             let temp_dir_guard = TempDirGuard::create("ctdozlite_sync")?;
             let mut curr_offset: usize = 0;
             let mut extracted_files: Vec<(String, std::path::PathBuf, Option<i64>, bool)> =
@@ -2250,7 +2278,7 @@ pub async fn import_mobile_backup_container_with_checksum(
                     anyhow::bail!("V1 backup TOC entry offset overflow");
                 };
                 if next_offset > parsed.payload.len() {
-                    break;
+                    anyhow::bail!("V1 backup TOC exceeds decompressed payload");
                 }
                 let db_bytes = &parsed.payload[curr_offset..next_offset];
                 curr_offset = next_offset;

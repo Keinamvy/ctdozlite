@@ -5447,14 +5447,19 @@ impl ZaloGuiApp {
             ctx.request_repaint();
         }
         if trigger_resend_phone_sync {
-            self.phone_sync_progress = 0.05;
-            self.phone_sync_status = "📲 Đang gửi lại yêu cầu đồng bộ tin nhắn tới điện thoại…".into();
-            self.phone_sync_last_report = None;
             let threads = self.threads.clone();
-            if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::ResendPhoneSyncRequest { threads });
+            if WORKER_TX
+                .get()
+                .is_some_and(|tx| tx.send(WorkerCmd::ResendPhoneSyncRequest { threads }).is_ok())
+            {
+                self.phone_sync_progress = 0.05;
+                self.phone_sync_status =
+                    "📲 Đang gửi lại yêu cầu đồng bộ tin nhắn tới điện thoại…".into();
+                self.phone_sync_last_report = None;
+                self.show_toast("📲 Đang gửi lại yêu cầu đồng bộ tới điện thoại…");
+            } else {
+                self.show_toast("⚠️ Tiến trình nền không khả dụng — không thể gửi lại yêu cầu đồng bộ");
             }
-            self.show_toast("📲 Đang gửi lại yêu cầu đồng bộ tới điện thoại…");
             ctx.request_repaint();
         }
         if apply_proxy_now {

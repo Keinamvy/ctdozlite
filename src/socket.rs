@@ -249,27 +249,40 @@ pub fn complete_sync_ack_from_payload(cmd: u16, payload: &Value) -> bool {
         return false;
     };
 
-    let error_code = payload
+    let nested_error_code = [
+        data_node.pointer("/data/error_code"),
+        data_node.pointer("/data/errorCode"),
+        data_node.pointer("/data/err"),
+        data_node.get("error_code"),
+        data_node.get("errorCode"),
+        data_node.get("err"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(json_i64)
+    .find(|&c| c != 0);
+
+    let top_error_code = payload
         .get("error_code")
         .or_else(|| payload.get("errorCode"))
         .and_then(json_i64)
-        .or_else(|| {
-            data_node
-                .get("error_code")
-                .or_else(|| data_node.get("errorCode"))
-                .and_then(json_i64)
-        })
-        .unwrap_or(0);
+        .filter(|&c| c != 0);
+
+    let error_code = top_error_code.or(nested_error_code).unwrap_or(0);
 
     let error_message = payload
         .get("error_message")
         .or_else(|| payload.get("errorMessage"))
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
         .or_else(|| {
             data_node
-                .get("error_message")
+                .pointer("/data/error_message")
+                .or_else(|| data_node.pointer("/data/errorMessage"))
+                .or_else(|| data_node.get("error_message"))
                 .or_else(|| data_node.get("errorMessage"))
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
         })
         .unwrap_or_default()
         .to_string();
@@ -357,6 +370,17 @@ pub fn build_sync_ack_delete_body(sync_id: &str, reason: u8, req_id: &str) -> Va
     })
 }
 
+struct AckWaiterGuard(Option<String>);
+impl Drop for AckWaiterGuard {
+    fn drop(&mut self) {
+        if let Some(req_id) = self.0.take() {
+            if let Ok(mut map) = sync_ack_waiters().lock() {
+                map.remove(&req_id);
+            }
+        }
+    }
+}
+
 async fn send_sync_cmd_and_wait(
     cmd: u16,
     req_id: String,
@@ -364,21 +388,20 @@ async fn send_sync_cmd_and_wait(
     timeout_ms: u64,
 ) -> std::result::Result<WsSyncAck, WsSyncAckError> {
     let rx = register_sync_ack_waiter(&req_id);
+    let mut guard = AckWaiterGuard(Some(req_id));
     if !send_ws_frame(cmd, 0, 1, Some(body)) {
-        if let Ok(mut map) = sync_ack_waiters().lock() {
-            map.remove(&req_id);
-        }
         return Err(WsSyncAckError::NotConnected);
     }
     match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(_)) => Err(WsSyncAckError::SocketClosed),
-        Err(_) => {
-            if let Ok(mut map) = sync_ack_waiters().lock() {
-                map.remove(&req_id);
-            }
-            Err(WsSyncAckError::Timeout { cmd, timeout_ms })
+        Ok(Ok(res)) => {
+            guard.0 = None;
+            res
         }
+        Ok(Err(_)) => {
+            guard.0 = None;
+            Err(WsSyncAckError::SocketClosed)
+        }
+        Err(_) => Err(WsSyncAckError::Timeout { cmd, timeout_ms }),
     }
 }
 
