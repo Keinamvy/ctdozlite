@@ -56,6 +56,14 @@ async fn process_sync_v2_msg_batch(
             }
         }
         Err(e) => {
+            let _ = crate::sync_state::SyncSessionRegistry::global().with_session_mut(
+                sync_id,
+                |st| {
+                    st.record_batch_import_failure(
+                        crate::sync_state::SyncFailureReason::CryptoError,
+                    );
+                },
+            );
             drop(inflight);
             crate::logger::log_sync(&format!("msg FAIL: sync={} err={}", sync_id, e));
             let err = format!("⚠️ Lỗi giải mã tin nhắn Sync v2 ({sync_id}): {e}");

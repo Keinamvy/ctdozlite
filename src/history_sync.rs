@@ -786,13 +786,21 @@ async fn start_sync_v2_session_with_queries(
             }
         }
         Err(err) => {
+            let reason = err
+                .downcast_ref::<crate::session::SessionError>()
+                .filter(|se| matches!(se.code, 211 | 1034))
+                .map_or(SyncFailureReason::SocketClosed, |se| {
+                    SyncFailureReason::ProtocolError(
+                        se.code.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                    )
+                });
             let diag = format!("V2 WS & HTTP cmd 12888 đều thất bại: {err}");
             crate::logger::log_sync(&diag);
             SyncSessionRegistry::global().remove_session(&sync_id);
             clear_sync_v2_conv_session(&sync_id);
             set_active_v2_sync_id(None);
             V2StartOutcome::InstantFallbackV1 {
-                reason: SyncFailureReason::SocketClosed,
+                reason,
                 diagnostic: diag,
             }
         }
@@ -1368,7 +1376,12 @@ where
                                     break 'v2_stages;
                                 }
                                 V2SessionWaitOutcome::Failed { reason, diagnostic } => {
-                                    if reason == SyncFailureReason::BatchTimeout
+                                    let is_isolated_chunk_err = matches!(
+                                        reason,
+                                        SyncFailureReason::BatchTimeout
+                                            | SyncFailureReason::ProtocolError(502)
+                                    );
+                                    if is_isolated_chunk_err
                                         && protocol == PhoneSyncProtocol::V2
                                         && consecutive_chunk_timeouts < 2
                                     {
@@ -1376,9 +1389,7 @@ where
                                         warnings.push(diagnostic);
                                         continue;
                                     }
-                                    if reason == SyncFailureReason::BatchTimeout
-                                        && sync_v2_imported_count() > 0
-                                    {
+                                    if is_isolated_chunk_err && sync_v2_imported_count() > 0 {
                                         warnings.push(diagnostic);
                                         break 'v2_stages;
                                     }
@@ -1389,9 +1400,7 @@ where
                                     break 'v2_stages;
                                 }
                                 V2SessionWaitOutcome::FallbackV1 { reason, diagnostic } => {
-                                    if protocol != PhoneSyncProtocol::V2
-                                        && sync_v2_imported_count() == 0
-                                    {
+                                    if sync_v2_imported_count() == 0 {
                                         should_fallback_v1 = true;
                                     }
                                     failure_reason = reason;
@@ -1403,7 +1412,7 @@ where
                             }
                         }
                         V2StartOutcome::InstantFallbackV1 { reason, diagnostic } => {
-                            if protocol != PhoneSyncProtocol::V2 && sync_v2_imported_count() == 0 {
+                            if sync_v2_imported_count() == 0 {
                                 should_fallback_v1 = true;
                             }
                             failure_reason = Some(reason);
@@ -2838,25 +2847,31 @@ static SYNC_V2_IMPORTED_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SYNC_V2_LAST_SEEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static SYNC_V2_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+static SYNC_V2_RUN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static PENDING_V2_BATCHES: std::sync::Mutex<Vec<(String, String, bool)>> =
     std::sync::Mutex::new(Vec::new());
 static SYNC_V2_PENDING_LAST_AT_SECS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-pub struct SyncV2InflightGuard;
+pub struct SyncV2InflightGuard {
+    run_gen: u64,
+}
 
 impl SyncV2InflightGuard {
     pub fn enter() -> Self {
+        let run_gen = SYNC_V2_RUN_GEN.load(Ordering::SeqCst);
         SYNC_V2_INFLIGHT.fetch_add(1, Ordering::SeqCst);
-        Self
+        Self { run_gen }
     }
 }
 
 impl Drop for SyncV2InflightGuard {
     fn drop(&mut self) {
-        let _ = SYNC_V2_INFLIGHT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-            Some(v.saturating_sub(1))
-        });
+        if self.run_gen == SYNC_V2_RUN_GEN.load(Ordering::SeqCst) {
+            let _ = SYNC_V2_INFLIGHT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.saturating_sub(1))
+            });
+        }
     }
 }
 
@@ -2873,6 +2888,7 @@ pub fn sync_v2_inflight_count() -> usize {
 }
 
 pub fn reset_sync_v2_imported_count() {
+    SYNC_V2_RUN_GEN.fetch_add(1, Ordering::SeqCst);
     SYNC_V2_IMPORTED_COUNT.store(0, Ordering::Relaxed);
     SYNC_V2_LAST_SEEN.store(false, Ordering::SeqCst);
     SYNC_V2_INFLIGHT.store(0, Ordering::SeqCst);

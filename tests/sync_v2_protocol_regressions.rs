@@ -1189,3 +1189,84 @@ fn sync_v2_missing_is_last_after_metadata_fulfills_after_quiet_window() {
     assert_eq!(state.check_timeout_at(t0 + Duration::from_millis(6_300)), None);
     assert_eq!(state.step(), &SyncSessionStep::Fulfilled);
 }
+
+#[test]
+fn sync_v2_error_only_grace_expiry_and_nested_ack_errors() {
+    let t0 = Instant::now();
+    let mut state = SyncV2SessionState::new(
+        "sync-err-only".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x88_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    state.mark_requested_at(t0);
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-err-only".to_string(),
+            idx: Some(0),
+            err: 502,
+            message: "err".to_string(),
+            is_last: true,
+        },
+        t0 + Duration::from_millis(100),
+    ));
+    assert_eq!(state.step(), &SyncSessionStep::ReceivingBackup);
+    // After 8s error-only grace with no usable data, fails with ProtocolError(502).
+    assert_eq!(
+        state.check_timeout_at(t0 + Duration::from_millis(8_200)),
+        Some(SyncFailureReason::ProtocolError(502))
+    );
+    assert_eq!(
+        state.step(),
+        &SyncSessionStep::Failed(SyncFailureReason::ProtocolError(502))
+    );
+
+    // Unindexed duplicate URL with isLast=true updates total_batches and fulfills.
+    let mut unidx = SyncV2SessionState::new(
+        "sync-unidx".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x89_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    unidx.mark_requested_at(t0);
+    assert!(unidx.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Batch {
+            url: "https://files-wpa.chat.zalo.me/meta-only".to_string(),
+            sync_id: "sync-unidx".to_string(),
+            batch_type: BATCH_TYPE_METADATA_EMBEDDED,
+            idx: None,
+            is_last: false,
+        },
+        t0 + Duration::from_millis(50),
+    ));
+    assert_eq!(unidx.step(), &SyncSessionStep::ReceivingBackup);
+    assert!(unidx.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Batch {
+            url: "https://files-wpa.chat.zalo.me/meta-only".to_string(),
+            sync_id: "sync-unidx".to_string(),
+            batch_type: BATCH_TYPE_METADATA_EMBEDDED,
+            idx: None,
+            is_last: true,
+        },
+        t0 + Duration::from_millis(80),
+    ));
+    assert_eq!(unidx.step(), &SyncSessionStep::Fulfilled);
+    unidx.record_batch_import_failure(SyncFailureReason::CryptoError);
+    assert_eq!(
+        unidx.step(),
+        &SyncSessionStep::Failed(SyncFailureReason::CryptoError)
+    );
+
+    // Nested /data/error_code=211 inside top-level error_code=0 resolves as ServerError(211).
+    let mut rx_nested = register_sync_ack_waiter("req_590_nested_211");
+    assert!(complete_sync_ack_from_payload(
+        CMD_SYNC_REQUEST,
+        &json!({
+            "error_code": 0,
+            "data": "{\"data\":{\"reqId\":\"req_590_nested_211\",\"error_code\":211}}"
+        })
+    ));
+    let nested_err = rx_nested
+        .try_recv()
+        .expect("ACK delivered")
+        .expect_err("must fail with 211");
+    assert!(nested_err.is_v1_fallback_error());
+}

@@ -713,8 +713,20 @@ pub fn try_decompress_sync_payload_with_limit(
                         "payload sync zstd vượt quá giới hạn giải nén ({limit} bytes)"
                     ));
                 }
-                Err(None) => return Ok(buf.to_vec()),
+                Err(None) => {
+                    if buf.len() > max_bytes {
+                        return Err(format!(
+                            "payload sync vượt quá giới hạn kích thước ({max_bytes} bytes)"
+                        ));
+                    }
+                    return Ok(buf.to_vec());
+                }
             }
+        }
+        if buf.len() > max_bytes {
+            return Err(format!(
+                "payload sync vượt quá giới hạn kích thước ({max_bytes} bytes)"
+            ));
         }
         return Ok(buf.to_vec());
     }
@@ -2511,7 +2523,10 @@ pub fn normalize_v1_chat_content(
             }
             if let Some(quote_obj) = obj.get("quote").and_then(Value::as_object) {
                 let valid_qid = |v: &Value| match v {
-                    Value::String(s) if !s.is_empty() && s != "0" => Some(s.clone()),
+                    Value::String(s) => {
+                        let t = s.trim();
+                        (!t.is_empty() && !t.bytes().all(|b| b == b'0')).then(|| t.to_string())
+                    }
                     Value::Number(n) if n.as_u64().is_some_and(|x| x > 0) => Some(n.to_string()),
                     _ => None,
                 };

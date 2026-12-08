@@ -151,7 +151,7 @@ impl std::error::Error for WsSyncAckError {}
 type SyncAckSender = oneshot::Sender<std::result::Result<WsSyncAck, WsSyncAckError>>;
 type SyncAckWaiterMap = std::collections::HashMap<String, (u64, SyncAckSender)>;
 
-static WS_OUTBOUND_TX: std::sync::Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>> =
+static WS_OUTBOUND_TX: std::sync::Mutex<Option<(u64, mpsc::UnboundedSender<Vec<u8>>)>> =
     std::sync::Mutex::new(None);
 static WS_ACTIVE_AUTHED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -334,11 +334,35 @@ impl Drop for ActiveConnGuard {
 pub fn send_ws_frame(cmd: u16, sub_cmd: u8, version: u8, data: Option<&Value>) -> bool {
     let frame = encode_frame(cmd, sub_cmd, version, data);
     if let Ok(guard) = WS_OUTBOUND_TX.lock() {
-        if let Some(ref tx) = *guard {
+        if let Some((_, ref tx)) = *guard {
             return tx.send(frame).is_ok();
         }
     }
     false
+}
+
+fn send_ws_frame_with_waiter(
+    cmd: u16,
+    sub_cmd: u8,
+    version: u8,
+    data: Option<&Value>,
+    req_id: &str,
+) -> Option<oneshot::Receiver<std::result::Result<WsSyncAck, WsSyncAckError>>> {
+    let frame = encode_frame(cmd, sub_cmd, version, data);
+    let guard = WS_OUTBOUND_TX.lock().ok()?;
+    let (conn_id, tx) = guard.as_ref()?;
+    let (waiter_tx, rx) = oneshot::channel();
+    if let Ok(mut map) = sync_ack_waiters().lock() {
+        map.insert(req_id.to_string(), (*conn_id, waiter_tx));
+    }
+    if tx.send(frame).is_ok() {
+        Some(rx)
+    } else {
+        if let Ok(mut map) = sync_ack_waiters().lock() {
+            map.remove(req_id);
+        }
+        None
+    }
 }
 
 /// Build the flat JSON body for WS `cmd 592` (`{ syncId, toDevice: 0, reqId }`).
@@ -387,11 +411,10 @@ async fn send_sync_cmd_and_wait(
     body: &Value,
     timeout_ms: u64,
 ) -> std::result::Result<WsSyncAck, WsSyncAckError> {
-    let rx = register_sync_ack_waiter(&req_id);
-    let mut guard = AckWaiterGuard(Some(req_id));
-    if !send_ws_frame(cmd, 0, 1, Some(body)) {
+    let Some(rx) = send_ws_frame_with_waiter(cmd, 0, 1, Some(body), &req_id) else {
         return Err(WsSyncAckError::NotConnected);
-    }
+    };
+    let mut guard = AckWaiterGuard(Some(req_id));
     match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
         Ok(Ok(res)) => {
             guard.0 = None;
@@ -955,7 +978,7 @@ async fn run_once(
     let _out_tx = match role {
         SocketRole::Active => {
             if let Ok(mut g) = WS_OUTBOUND_TX.lock() {
-                *g = Some(out_tx);
+                *g = conn_id.map(|id| (id, out_tx));
             }
             None
         }

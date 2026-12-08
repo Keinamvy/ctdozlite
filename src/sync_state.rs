@@ -481,6 +481,10 @@ pub struct SyncV2SessionState {
     seen_unindexed_urls: HashSet<String>,
     /// Synthetic descending index allocator for unindexed (`idx == None`) batches.
     next_unindexed_idx: u32,
+    /// Number of real data/metadata batches accepted for this session (preserved after `mark_batch_consumed`).
+    accepted_data_batches: u32,
+    /// Most recent per-batch error code observed for error-only grace expiry reporting.
+    last_error_code: Option<i32>,
     progress_tx: watch::Sender<SyncProgressSnapshot>,
     session_record_tx: watch::Sender<SessionRecordWaitState>,
 }
@@ -526,6 +530,8 @@ impl SyncV2SessionState {
             last_activity_at: None,
             seen_unindexed_urls: HashSet::new(),
             next_unindexed_idx: u32::MAX,
+            accepted_data_batches: 0,
+            last_error_code: None,
             progress_tx,
             session_record_tx,
         }
@@ -722,6 +728,19 @@ impl SyncV2SessionState {
         self.pending_batches.retain(|_, batch| batch.url != url);
     }
 
+    /// Marks the session as failed when an accepted message batch exhausts retries or fails decryption,
+    /// overriding `Fulfilled` so the waiter does not report a complete sync with missing messages.
+    pub fn record_batch_import_failure(&mut self, reason: SyncFailureReason) {
+        if self.step.already_released() || matches!(self.step, SyncSessionStep::Cancelled) {
+            return;
+        }
+        self.step = SyncSessionStep::Failed(reason.clone());
+        self.failure_reason = Some(reason);
+        self.mobile_idle = false;
+        self.batch_timer.clear();
+        self.broadcast_snapshot();
+    }
+
     /// Increments the imported message counter and broadcasts an updated snapshot.
     pub fn record_imported_messages(&mut self, added: usize) {
         self.imported_messages = self.imported_messages.saturating_add(added);
@@ -800,11 +819,11 @@ impl SyncV2SessionState {
             && !self.mobile_idle
             && !self.responsed_batch_ids.is_empty()
         {
+            let has_usable_data = self.session_record.is_some()
+                || self.accepted_data_batches > 0
+                || self.imported_messages > 0;
             let quiet_grace_ms = if self.total_batches.is_some() {
-                if self.session_record.is_some()
-                    || !self.pending_batches.is_empty()
-                    || self.imported_messages > 0
-                {
+                if has_usable_data {
                     Some(3_000)
                 } else {
                     Some(8_000)
@@ -818,6 +837,13 @@ impl SyncV2SessionState {
                 if self.last_activity_at.is_some_and(|t| {
                     now.saturating_duration_since(t) >= Duration::from_millis(grace_ms)
                 }) {
+                    if !has_usable_data {
+                        if let Some(code) = self.last_error_code {
+                            let reason = SyncFailureReason::ProtocolError(code);
+                            self.mark_failed(reason.clone());
+                            return Some(reason);
+                        }
+                    }
                     self.step = SyncSessionStep::Fulfilled;
                     self.batch_timer.clear();
                     self.broadcast_snapshot();
@@ -1000,6 +1026,17 @@ impl SyncV2SessionState {
                     }
                     None => {
                         if !self.seen_unindexed_urls.insert(url.clone()) {
+                            if *is_last {
+                                self.last_activity_at = Some(now);
+                                self.total_batches = Some(
+                                    self.responsed_batch_ids.len().min(u32::MAX as usize) as u32,
+                                );
+                                if self.is_fulfilled() {
+                                    self.step = SyncSessionStep::Fulfilled;
+                                    self.batch_timer.clear();
+                                }
+                                self.broadcast_snapshot();
+                            }
                             return true;
                         }
                         let synthetic = self.next_unindexed_idx;
@@ -1012,6 +1049,7 @@ impl SyncV2SessionState {
                     return true;
                 }
                 self.responsed_batch_ids.insert(batch_idx);
+                self.accepted_data_batches = self.accepted_data_batches.saturating_add(1);
                 self.last_activity_at = Some(now);
                 self.pending_batches.insert(
                     batch_idx,
@@ -1087,6 +1125,7 @@ impl SyncV2SessionState {
                 }
                 self.mobile_idle = false;
                 self.last_activity_at = Some(now);
+                self.last_error_code = Some(code);
                 if let Some(batch_idx) = idx {
                     self.responsed_batch_ids.insert(*batch_idx);
                     if *is_last {
@@ -1098,7 +1137,7 @@ impl SyncV2SessionState {
                 }
                 let has_usable_data = self.imported_messages > 0
                     || self.session_record.is_some()
-                    || !self.pending_batches.is_empty();
+                    || self.accepted_data_batches > 0;
                 if self.is_fulfilled() && has_usable_data {
                     self.step = SyncSessionStep::Fulfilled;
                     self.batch_timer.clear();
