@@ -1108,9 +1108,14 @@ pub enum GuiEvent {
     },
     PhoneSyncFinished {
         threads: Vec<Thread>,
+        protocol: crate::history_sync::PhoneSyncProtocol,
         added: usize,
+        phone_added: usize,
+        cloud_added: usize,
         active_threads: usize,
+        conversations_discovered: usize,
         cancelled: bool,
+        failure_reason: Option<crate::sync_state::SyncFailureReason>,
         error: Option<String>,
         /// Why the phone (Sync V2) step could not start, captured by the worker for this run.
         phone_error: Option<String>,
@@ -6873,9 +6878,14 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::PhoneSyncFinished {
                     threads,
+                    protocol: _,
                     added,
+                    phone_added: _,
+                    cloud_added: _,
                     active_threads,
+                    conversations_discovered: _,
                     cancelled,
+                    failure_reason: _,
                     error,
                     phone_error,
                     warnings,

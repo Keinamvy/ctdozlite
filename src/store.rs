@@ -1626,6 +1626,11 @@ impl MessageStore {
     /// original row — otherwise the sweep re-persists expiry every 2s tick and a
     /// restart restores the original content from the stale row (gui.rs:1908).
     pub fn upsert_message(&mut self, msg: &StoredMessage) -> Result<bool> {
+        Self::upsert_message_on_conn(&self.conn, msg)
+    }
+
+    /// Upsert a single message directly on a `Connection` or `Transaction`.
+    fn upsert_message_on_conn(conn: &Connection, msg: &StoredMessage) -> Result<bool> {
         let trimmed = msg.text.trim();
         let is_tombstone =
             msg.raw_json.is_empty() && trimmed == crate::chat::VANISH_EXPIRED_TEXT;
@@ -1634,7 +1639,7 @@ impl MessageStore {
         } else {
             msg.raw_json.as_str()
         };
-        let rows = self.conn.execute(
+        let rows = conn.execute(
             "INSERT OR IGNORE INTO messages (msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
@@ -1655,7 +1660,7 @@ impl MessageStore {
                 || msg.msg_type == "undo");
         if rows == 0 {
             if is_tombstone {
-                self.conn.execute(
+                conn.execute(
                     "UPDATE messages SET raw_json = ?1, msg_type = ?2, text = ?4,
                          startup_snapshot_json = '' WHERE msg_id = ?3 AND thread_id = ?5",
                     params![
@@ -1667,7 +1672,7 @@ impl MessageStore {
                     ],
                 )?;
             } else if is_incoming_undo {
-                let _ = self.conn.execute(
+                let _ = conn.execute(
                     "UPDATE messages
                      SET text = '[Tin nhắn đã thu hồi]', msg_type = 'chat.undo', raw_json = '{}'
                      WHERE msg_id = ?1
@@ -1678,7 +1683,7 @@ impl MessageStore {
                 );
                 // Anti-recall: never overwrite saved original text, raw_json, or msg_type
                 // with a `[Tin nhắn đã thu hồi]` / `chat.undo` payload; mark existing content.
-                let _ = self.conn.execute(
+                let _ = conn.execute(
                     "UPDATE messages
                      SET text = '[Đã thu hồi] ' || text
                      WHERE msg_id = ?1
@@ -1691,7 +1696,7 @@ impl MessageStore {
                     params![msg.msg_id, msg.thread_id],
                 );
             } else if !msg.raw_json.is_empty() {
-                let _ = self.conn.execute(
+                let _ = conn.execute(
                     "UPDATE messages
                      SET raw_json = CASE
                              WHEN json_valid(raw_json) AND json_valid(?1) THEN
@@ -1729,7 +1734,7 @@ impl MessageStore {
                     params![msg.raw_json, msg.msg_type, msg.msg_id, msg.text, msg.thread_id],
                 );
             } else if trimmed.starts_with("[Đã thu hồi]") {
-                let _ = self.conn.execute(
+                let _ = conn.execute(
                     "UPDATE messages
                      SET text = CASE
                          WHEN LENGTH(TRIM(?2)) > 14 THEN ?2
@@ -1875,6 +1880,15 @@ impl MessageStore {
         vanish_from_user: bool,
         contact_name: bool,
     ) -> Result<()> {
+        Self::upsert_thread_on_conn(&self.conn, t, vanish_from_user, contact_name)
+    }
+
+    fn upsert_thread_on_conn(
+        conn: &Connection,
+        t: &StoredThread,
+        vanish_from_user: bool,
+        contact_name: bool,
+    ) -> Result<()> {
         // History-only upsert: keep stored vanish columns (CASE mirrors the
         // read-point CASE). User-intent upsert: overwrite (incl. explicit 0/0 disable).
         let (vanish_dur, vanish_start) = if vanish_from_user {
@@ -1883,7 +1897,7 @@ impl MessageStore {
             // Sentinel: negative keeps the CASE on the stored value.
             (-1, -1)
         };
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO threads (thread_id, name, is_group, last_ts, vanish_duration_sec, vanish_started_at_sec, last_read_msg_id, contact_name)
              VALUES (?1, ?2, ?3, ?4, CASE WHEN ?5 < 0 THEN 0 ELSE ?5 END, CASE WHEN ?6 < 0 THEN 0 ELSE ?6 END, ?7, ?8)
              ON CONFLICT(thread_id) DO UPDATE SET
@@ -1948,7 +1962,12 @@ impl MessageStore {
             ],
         )?;
         if vanish_from_user {
-            self.upsert_thread_vanish(&t.thread_id, t.vanish_duration_sec, t.vanish_started_at_sec)?;
+            Self::upsert_thread_vanish_on_conn(
+                conn,
+                &t.thread_id,
+                t.vanish_duration_sec,
+                t.vanish_started_at_sec,
+            )?;
         }
         Ok(())
     }
@@ -1972,11 +1991,20 @@ impl MessageStore {
         duration_sec: i64,
         started_at_sec: i64,
     ) -> Result<()> {
+        Self::upsert_thread_vanish_on_conn(&self.conn, thread_id, duration_sec, started_at_sec)
+    }
+
+    fn upsert_thread_vanish_on_conn(
+        conn: &Connection,
+        thread_id: &str,
+        duration_sec: i64,
+        started_at_sec: i64,
+    ) -> Result<()> {
         if thread_id.is_empty() {
             return Ok(());
         }
         if duration_sec > 0 {
-            self.conn.execute(
+            conn.execute(
                 "INSERT INTO thread_vanish (thread_id, duration_sec, started_at_sec)
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(thread_id) DO UPDATE SET duration_sec = excluded.duration_sec,
@@ -1984,7 +2012,7 @@ impl MessageStore {
                 params![thread_id, duration_sec, started_at_sec],
             )?;
         } else {
-            let _ = self.conn.execute(
+            let _ = conn.execute(
                 "DELETE FROM thread_vanish WHERE thread_id = ?1",
                 params![thread_id],
             );
@@ -2003,6 +2031,56 @@ impl MessageStore {
             .ok()
             .filter(|(d, _)| *d > 0)
     }
+    /// Upsert a batch of threads and messages inside a single SQLite transaction.
+    ///
+    /// Returns the number of newly inserted message rows (`INSERT OR IGNORE` hits).
+    ///
+    /// # Errors
+    /// Returns an error if opening, executing, or committing the SQLite transaction fails.
+    pub fn upsert_sync_batch(
+        &mut self,
+        threads: &[StoredThread],
+        messages: &[StoredMessage],
+    ) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        for thread in threads {
+            Self::upsert_thread_on_conn(&tx, thread, false, false)?;
+        }
+        let mut inserted = 0usize;
+        for msg in messages {
+            if Self::upsert_message_on_conn(&tx, msg)? {
+                inserted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// Return `(min_ts, max_ts)` per `thread_id` for all threads that have stored messages.
+    ///
+    /// Used by Sync V2 incremental range planning to distinguish `FULL` vs `INCREMENTAL`
+    /// sync windows against local SQLite state.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn thread_ts_bounds(&self) -> Result<std::collections::HashMap<String, (i64, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, MIN(ts), MAX(ts) FROM messages WHERE ts > 0 GROUP BY thread_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows.flatten() {
+            out.insert(row.0, (row.1, row.2));
+        }
+        Ok(out)
+    }
+
     /// Id of the oldest stored server message in a thread, where a history sync resumes from.
     /// Local ids (`out_*`, `{thread}_{ts}`) and `"0"` are skipped: the server rejects them as cursors.
     pub fn oldest_msg_id(&self, thread_id: &str) -> Option<String> {
