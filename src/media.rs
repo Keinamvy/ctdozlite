@@ -90,13 +90,22 @@ pub fn selected_camera_device() -> String {
 }
 
 static VERIFIED_FFMPEG_EXE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+static VERIFIED_MEDIA_HELPER_EXE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+static HELPER_CAMERA_ID_BY_LABEL: Mutex<Option<std::collections::HashMap<String, String>>> =
+    Mutex::new(None);
 
 #[cfg(target_os = "windows")]
 const FFMPEG_BIN_NAME: &str = "ffmpeg.exe";
 #[cfg(not(target_os = "windows"))]
 const FFMPEG_BIN_NAME: &str = "ffmpeg";
 
-fn is_usable_ffmpeg_file(path: &std::path::Path) -> bool {
+#[cfg(target_os = "windows")]
+const MEDIA_HELPER_BIN_NAME: &str = "ctdozlite-media-helper.exe";
+#[cfg(not(target_os = "windows"))]
+const MEDIA_HELPER_BIN_NAME: &str = "ctdozlite-media-helper";
+
+/// Return whether `path` points to a regular executable file on the current platform.
+fn is_usable_executable_file(path: &std::path::Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -113,6 +122,142 @@ fn is_usable_ffmpeg_file(path: &std::path::Path) -> bool {
     true
 }
 
+fn find_media_helper_in_workspace(ws: &std::path::Path) -> Option<std::path::PathBuf> {
+    let helper_root = ws.join("tools").join("media-helper");
+    let build_dir = helper_root.join("build");
+    for cand in [
+        build_dir.join(MEDIA_HELPER_BIN_NAME),
+        build_dir.join("Release").join(MEDIA_HELPER_BIN_NAME),
+        build_dir.join("Debug").join(MEDIA_HELPER_BIN_NAME),
+        helper_root.join(MEDIA_HELPER_BIN_NAME),
+    ] {
+        if is_usable_executable_file(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Resolve the `ctdozlite-media-helper` executable using explicit override, executable sibling,
+/// and workspace build fallbacks (plus ancestor walk from `exe_dir` for `cargo test` binaries).
+pub fn resolve_media_helper_exe_with(
+    env_override: Option<&std::ffi::OsStr>,
+    exe_dir: Option<&std::path::Path>,
+    workspace_dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.to_string_lossy().trim().trim_matches('"').to_string();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if is_usable_executable_file(&p) {
+                return Some(p);
+            }
+        }
+    }
+
+    if let Some(dir) = exe_dir {
+        for cand in [
+            dir.join(MEDIA_HELPER_BIN_NAME),
+            dir.join("bin").join(MEDIA_HELPER_BIN_NAME),
+        ] {
+            if is_usable_executable_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+
+    if let Some(ws) = workspace_dir {
+        if let Some(found) = find_media_helper_in_workspace(ws) {
+            return Some(found);
+        }
+    }
+
+    if let Some(dir) = exe_dir {
+        for anc in dir.ancestors().take(6) {
+            if let Some(found) = find_media_helper_in_workspace(anc) {
+                return Some(found);
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolve the `ctdozlite-media-helper` binary path from env overrides, sibling binaries, or workspace builds.
+pub fn resolve_media_helper_exe() -> Option<std::path::PathBuf> {
+    let env_override = std::env::var_os("CTDOZLITE_MEDIA_HELPER");
+    let current_exe = std::env::current_exe().ok();
+    let exe_dir = current_exe.as_deref().and_then(|p| p.parent());
+    let manifest_ws = option_env!("CARGO_MANIFEST_DIR").map(std::path::Path::new);
+    if let Some(found) =
+        resolve_media_helper_exe_with(env_override.as_deref(), exe_dir, manifest_ws)
+    {
+        return Some(found);
+    }
+    let cwd = std::env::current_dir().ok();
+    if let Some(cwd_path) = cwd.as_deref() {
+        if manifest_ws != Some(cwd_path) {
+            return resolve_media_helper_exe_with(
+                env_override.as_deref(),
+                exe_dir,
+                Some(cwd_path),
+            );
+        }
+    }
+    None
+}
+
+/// Build a `Command` targeting the resolved `ctdozlite-media-helper` binary (suppressing console flash on Windows).
+pub fn media_helper_command() -> Option<std::process::Command> {
+    let exe = resolve_media_helper_exe()?;
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(exe);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    Some(cmd)
+}
+
+/// Check whether `ctdozlite-media-helper` is available and passes `probe` (or `--help`),
+/// caching only the verified path and never poisoning missing binaries.
+pub fn is_media_helper_available() -> bool {
+    let Some(exe) = resolve_media_helper_exe() else {
+        return false;
+    };
+    if let Ok(g) = VERIFIED_MEDIA_HELPER_EXE.lock() {
+        if g.as_ref() == Some(&exe) {
+            return true;
+        }
+    }
+    let run_check = |arg: &str| -> bool {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg(arg)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.status().map(|s| s.success()).unwrap_or(false)
+    };
+    let ok = run_check("probe") || run_check("--help");
+    if ok {
+        if let Ok(mut g) = VERIFIED_MEDIA_HELPER_EXE.lock() {
+            *g = Some(exe);
+        }
+    }
+    ok
+}
+
+/// Return whether either `ctdozlite-media-helper` or `ffmpeg` is available for video call capture/decoding.
+pub fn is_video_call_media_available() -> bool {
+    is_media_helper_available() || is_ffmpeg_available()
+}
+
 fn scan_winget_gyan_ffmpeg(local_app_data: &std::path::Path) -> Option<std::path::PathBuf> {
     let pkgs = local_app_data.join("Microsoft").join("WinGet").join("Packages");
     let entries = std::fs::read_dir(&pkgs).ok()?;
@@ -124,13 +269,13 @@ fn scan_winget_gyan_ffmpeg(local_app_data: &std::path::Path) -> Option<std::path
         }
         let pkg_dir = entry.path();
         let direct = pkg_dir.join("bin").join("ffmpeg.exe");
-        if is_usable_ffmpeg_file(&direct) {
+        if is_usable_executable_file(&direct) {
             return Some(direct);
         }
         if let Ok(sub_entries) = std::fs::read_dir(&pkg_dir) {
             for sub in sub_entries.take(16).flatten() {
                 let candidate = sub.path().join("bin").join("ffmpeg.exe");
-                if is_usable_ffmpeg_file(&candidate) {
+                if is_usable_executable_file(&candidate) {
                     return Some(candidate);
                 }
             }
@@ -155,7 +300,7 @@ fn resolve_ffmpeg_exe_with(
             let trimmed = raw.to_string_lossy().trim().trim_matches('"').to_string();
             if !trimmed.is_empty() {
                 let p = std::path::PathBuf::from(trimmed);
-                if is_usable_ffmpeg_file(&p) {
+                if is_usable_executable_file(&p) {
                     return Some(p);
                 }
             }
@@ -164,7 +309,7 @@ fn resolve_ffmpeg_exe_with(
 
     if let Some(dir) = exe_dir {
         for cand in [dir.join(FFMPEG_BIN_NAME), dir.join("bin").join(FFMPEG_BIN_NAME)] {
-            if is_usable_ffmpeg_file(&cand) {
+            if is_usable_executable_file(&cand) {
                 return Some(cand);
             }
         }
@@ -176,7 +321,7 @@ fn resolve_ffmpeg_exe_with(
                 continue;
             }
             let cand = dir.join(FFMPEG_BIN_NAME);
-            if is_usable_ffmpeg_file(&cand) {
+            if is_usable_executable_file(&cand) {
                 return Some(cand);
             }
         }
@@ -189,14 +334,14 @@ fn resolve_ffmpeg_exe_with(
                 up.join("scoop").join("apps").join("ffmpeg").join("current").join("bin").join("ffmpeg.exe"),
                 up.join("scoop").join("shims").join("ffmpeg.exe"),
             ] {
-                if is_usable_ffmpeg_file(&cand) {
+                if is_usable_executable_file(&cand) {
                     return Some(cand);
                 }
             }
         }
         if let Some(la) = win_localappdata {
             let link = la.join("Microsoft").join("WinGet").join("Links").join("ffmpeg.exe");
-            if is_usable_ffmpeg_file(&link) {
+            if is_usable_executable_file(&link) {
                 return Some(link);
             }
             if let Some(found) = scan_winget_gyan_ffmpeg(la) {
@@ -205,25 +350,25 @@ fn resolve_ffmpeg_exe_with(
         }
         if let Some(pd) = win_programdata {
             let choco = pd.join("chocolatey").join("bin").join("ffmpeg.exe");
-            if is_usable_ffmpeg_file(&choco) {
+            if is_usable_executable_file(&choco) {
                 return Some(choco);
             }
         }
         if let Some(pf) = win_programfiles {
             let cand = pf.join("ffmpeg").join("bin").join("ffmpeg.exe");
-            if is_usable_ffmpeg_file(&cand) {
+            if is_usable_executable_file(&cand) {
                 return Some(cand);
             }
         }
         if let Some(pf86) = win_programfiles_x86 {
             let cand = pf86.join("ffmpeg").join("bin").join("ffmpeg.exe");
-            if is_usable_ffmpeg_file(&cand) {
+            if is_usable_executable_file(&cand) {
                 return Some(cand);
             }
         }
         if include_system_fallbacks {
             let root_cand = std::path::Path::new(r"C:\ffmpeg\bin\ffmpeg.exe");
-            if is_usable_ffmpeg_file(root_cand) {
+            if is_usable_executable_file(root_cand) {
                 return Some(root_cand.to_path_buf());
             }
         }
@@ -245,7 +390,7 @@ fn resolve_ffmpeg_exe_with(
                 "/usr/bin/ffmpeg",
             ] {
                 let p = std::path::Path::new(cand);
-                if is_usable_ffmpeg_file(p) {
+                if is_usable_executable_file(p) {
                     return Some(p.to_path_buf());
                 }
             }
@@ -468,7 +613,180 @@ pub fn list_media_devices_nonblocking(refresh: bool) -> (Vec<String>, Vec<String
     (mics, cams, DEVICES_SCANNING.load(Ordering::Acquire))
 }
 
+/// Header size in bytes for the `ctdozlite-media-helper` binary framed stdout protocol (`CZMH`).
+pub const CZMH_HEADER_SIZE: usize = 16;
+/// Maximum allowed `CZMH` frame payload size (16 MiB) to guard against corrupt stream OOM.
+pub const CZMH_MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// `CZMH` flag bit indicating an H.264 IDR keyframe access unit.
+pub const CZMH_FLAG_IDR: u8 = 0x01;
+
+/// Frame kind emitted by `ctdozlite-media-helper capture --mode framed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CzmhFrameKind {
+    H264Au,
+    PreviewRgba,
+}
+
+/// Decoded binary frame from the `ctdozlite-media-helper` `CZMH` framed protocol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CzmhFrame {
+    pub kind: CzmhFrameKind,
+    pub flags: u8,
+    pub width: u16,
+    pub height: u16,
+    pub payload: Vec<u8>,
+}
+
+impl CzmhFrame {
+    /// Return whether the frame carries the `CZMH_FLAG_IDR` keyframe bit.
+    pub fn is_idr(&self) -> bool {
+        (self.flags & CZMH_FLAG_IDR) != 0
+    }
+}
+
+/// Drain the next complete `CZMH` binary frame from `buf`.
+///
+/// # Errors
+/// Returns an error if the magic prefix does not match `CZMH`, the frame kind is unknown,
+/// or `payload_len` exceeds `CZMH_MAX_PAYLOAD_BYTES`.
+pub fn drain_next_czmh_frame(buf: &mut Vec<u8>) -> std::result::Result<Option<CzmhFrame>, &'static str> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let prefix_len = buf.len().min(4);
+    if buf[..prefix_len] != b"CZMH"[..prefix_len] {
+        return Err("invalid CZMH frame magic");
+    }
+    if buf.len() < CZMH_HEADER_SIZE {
+        return Ok(None);
+    }
+    let kind = match buf[4] {
+        1 => CzmhFrameKind::H264Au,
+        2 => CzmhFrameKind::PreviewRgba,
+        _ => return Err("unknown CZMH frame kind"),
+    };
+    let flags = buf[5];
+    let width = u16::from_le_bytes([buf[8], buf[9]]);
+    let height = u16::from_le_bytes([buf[10], buf[11]]);
+    let payload_len = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
+    if payload_len > CZMH_MAX_PAYLOAD_BYTES {
+        return Err("CZMH frame payload exceeds limit");
+    }
+    let total_len = CZMH_HEADER_SIZE + payload_len;
+    if buf.len() < total_len {
+        return Ok(None);
+    }
+    let payload = buf[CZMH_HEADER_SIZE..total_len].to_vec();
+    buf.drain(..total_len);
+    Ok(Some(CzmhFrame {
+        kind,
+        flags,
+        width,
+        height,
+        payload,
+    }))
+}
+
+#[derive(serde::Deserialize)]
+struct HelperCameraEntry {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    backend: String,
+}
+
+fn parse_media_helper_cameras_with_ids(
+    json: &str,
+) -> Option<(Vec<String>, std::collections::HashMap<String, String>)> {
+    let entries: Vec<HelperCameraEntry> = serde_json::from_str(json).ok()?;
+    let mut labels = Vec::with_capacity(entries.len());
+    let mut id_map = std::collections::HashMap::with_capacity(entries.len());
+    let mut seen_ids = std::collections::HashSet::with_capacity(entries.len());
+
+    for entry in entries {
+        let raw_id = entry.id.trim();
+        let raw_name = entry.name.trim();
+        let backend = entry.backend.trim();
+        if raw_id.is_empty() && raw_name.is_empty() {
+            continue;
+        }
+        if (!raw_name.is_empty() && is_ignored_virtual_or_ir_device(raw_name))
+            || (!raw_id.is_empty() && is_ignored_virtual_or_ir_device(raw_id))
+        {
+            continue;
+        }
+        if !raw_id.is_empty() && !seen_ids.insert(raw_id.to_string()) {
+            continue;
+        }
+        let base_label = if backend.eq_ignore_ascii_case("v4l2") && !raw_id.is_empty() {
+            raw_id.to_string()
+        } else if !raw_name.is_empty() {
+            raw_name.to_string()
+        } else {
+            raw_id.to_string()
+        };
+        let mut label = base_label.clone();
+        if labels.contains(&label) {
+            let mut idx = 2usize;
+            loop {
+                let candidate = format!("{base_label} ({idx})");
+                if !labels.contains(&candidate) {
+                    label = candidate;
+                    break;
+                }
+                idx += 1;
+            }
+        }
+        let target_id = if !raw_id.is_empty() {
+            raw_id.to_string()
+        } else {
+            label.clone()
+        };
+        id_map.insert(label.clone(), target_id);
+        labels.push(label);
+    }
+
+    Some((labels, id_map))
+}
+
+/// Parse `ctdozlite-media-helper list-cameras` JSON into display camera labels,
+/// returning `None` on malformed JSON and filtering virtual/IR cameras.
+pub fn parse_media_helper_cameras_json(json: &str) -> Option<Vec<String>> {
+    parse_media_helper_cameras_with_ids(json).map(|(labels, _)| labels)
+}
+
+fn resolve_media_helper_camera_id(label: &str) -> String {
+    if let Ok(g) = HELPER_CAMERA_ID_BY_LABEL.lock() {
+        if let Some(ref map) = *g {
+            if let Some(id) = map.get(label) {
+                return id.clone();
+            }
+        }
+    }
+    label.to_string()
+}
+
 fn enumerate_ffmpeg_cameras() -> Vec<String> {
+    if let Some(mut cmd) = media_helper_command() {
+        cmd.arg("list-cameras");
+        if let Some(bytes) =
+            run_bounded_pipe_command(&mut cmd, None, Duration::from_secs(3), 256 * 1024)
+        {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                if let Some((cams, id_map)) = parse_media_helper_cameras_with_ids(text) {
+                    if let Ok(mut g) = HELPER_CAMERA_ID_BY_LABEL.lock() {
+                        *g = Some(id_map);
+                    }
+                    return cams;
+                }
+            }
+        }
+    }
+    if let Ok(mut g) = HELPER_CAMERA_ID_BY_LABEL.lock() {
+        *g = None;
+    }
     #[cfg(target_os = "windows")]
     {
         let mut cmd = ffmpeg_command();
@@ -1277,7 +1595,11 @@ pub fn resolve_capture_camera_device(
     cams.iter().find(|c| !failed.iter().any(|f| f == *c)).cloned()
 }
 
-fn spawn_ffmpeg_stderr_logger(tag: &'static str, stderr: Option<std::process::ChildStderr>) {
+fn spawn_child_stderr_logger(
+    tag: &'static str,
+    label: &'static str,
+    stderr: Option<std::process::ChildStderr>,
+) {
     let Some(mut err) = stderr else {
         return;
     };
@@ -1293,15 +1615,164 @@ fn spawn_ffmpeg_stderr_logger(tag: &'static str, stderr: Option<std::process::Ch
             if chunks <= 20 {
                 let text = String::from_utf8_lossy(&buf[..n]).trim().to_string();
                 if !text.is_empty() {
-                    crate::voip_log::line(tag, format!("ffmpeg: {text}"));
+                    crate::voip_log::line(tag, format!("{label}: {text}"));
                 }
             }
         }
     });
 }
 
-/// Spawn a background webcam capture thread via `ffmpeg -f dshow` (on Windows) that encodes live 320x240 15fps
-/// Constrained Baseline H.264 access units for RTP transmission AND decodes a local PIP preview for the call window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureBackend {
+    MediaHelper,
+    Ffmpeg,
+}
+
+struct CaptureProcess {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    backend: CaptureBackend,
+    produced_au: bool,
+}
+
+impl CaptureProcess {
+    fn stop_and_wait(mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_helper_capture_process(
+    device_label: &str,
+    with_preview: bool,
+) -> std::io::Result<Option<CaptureProcess>> {
+    use std::process::Stdio;
+    let Some(mut cmd) = media_helper_command() else {
+        return Ok(None);
+    };
+    let resolved_id = resolve_media_helper_camera_id(device_label);
+    cmd.args([
+        "capture",
+        "--device",
+        &resolved_id,
+        "--width",
+        "320",
+        "--height",
+        "240",
+        "--fps",
+        "15",
+        "--bitrate",
+        "260000",
+        "--mode",
+        "framed",
+    ]);
+    if with_preview {
+        cmd.args(["--preview-width", "240", "--preview-height", "180"]);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    spawn_child_stderr_logger("VCAM", "media-helper", child.stderr.take());
+    let stdin = child.stdin.take();
+    Ok(Some(CaptureProcess {
+        child,
+        stdin,
+        backend: CaptureBackend::MediaHelper,
+        produced_au: false,
+    }))
+}
+
+fn spawn_ffmpeg_capture_process(device: &str) -> std::io::Result<CaptureProcess> {
+    use std::process::Stdio;
+    let mut cmd = ffmpeg_command();
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    #[cfg(target_os = "windows")]
+    cmd.args([
+        "-f",
+        "dshow",
+        "-rtbufsize",
+        "32M",
+        "-i",
+        &format!("video={device}"),
+    ]);
+    #[cfg(target_os = "macos")]
+    cmd.args([
+        "-f",
+        "avfoundation",
+        "-framerate",
+        "30",
+        "-i",
+        &format!("{device}:none"),
+    ]);
+    #[cfg(target_os = "linux")]
+    cmd.args(["-f", "v4l2", "-i", device]);
+    cmd.args([
+        "-vf",
+        "fps=15,scale=320:240:force_original_aspect_ratio=decrease,pad=320:240:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-tune",
+        "zerolatency",
+        "-profile:v",
+        "baseline",
+        "-level",
+        "3.0",
+        "-b:v",
+        "260k",
+        "-maxrate",
+        "320k",
+        "-bufsize",
+        "640k",
+        "-x264-params",
+        "keyint=10:min-keyint=1:bframes=0:ref=1:cabac=0:sliced-threads=0:scenecut=0:aud=1:repeat-headers=1",
+        "-f",
+        "h264",
+        "pipe:1",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    spawn_child_stderr_logger("VCAM", "ffmpeg", child.stderr.take());
+    Ok(CaptureProcess {
+        child,
+        stdin: None,
+        backend: CaptureBackend::Ffmpeg,
+        produced_au: false,
+    })
+}
+
+fn publish_captured_cam_au(
+    raw_au: &[u8],
+    cam_au_tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
+    prev_tx: Option<&std::sync::mpsc::SyncSender<Vec<u8>>>,
+) -> bool {
+    let clean = strip_leading_aud(raw_au);
+    if clean.is_empty() {
+        return false;
+    }
+    if let Ok(mut sh) = SHARED_CAM_H264.lock() {
+        sh.0 = sh.0.wrapping_add(1);
+        if au_has_idr(&clean) {
+            sh.2 = clean.clone();
+        }
+        sh.1 = clean.clone();
+    }
+    if let Some(ptx) = prev_tx {
+        let _ = ptx.try_send(clean.clone());
+    }
+    let _ = cam_au_tx.try_send(clean);
+    true
+}
+
+/// Spawn a background webcam capture thread preferring `ctdozlite-media-helper` (with inline
+/// RGBA preview and `K` keyframe requests) and falling back to `ffmpeg` when needed.
 fn spawn_camera_capture_thread(
     stop: Arc<AtomicBool>,
     cam_enabled: Arc<AtomicBool>,
@@ -1311,46 +1782,37 @@ fn spawn_camera_capture_thread(
     egui_ctx: Option<eframe::egui::Context>,
 ) {
     thread::spawn(move || {
-        use std::io::Read;
-        use std::process::Stdio;
+        use std::io::{Read, Write};
 
         let mut current_dev = String::new();
-        let mut child_opt: Option<std::process::Child> = None;
+        let mut proc_opt: Option<CaptureProcess> = None;
         let mut failed_devs: Vec<String> = Vec::new();
+        let mut helper_failed_devs: Vec<String> = Vec::new();
         let mut read_buf = [0u8; 8192];
         let mut stream_acc: Vec<u8> = Vec::with_capacity(65536);
         let mut warned_missing = false;
         let mut refreshed_empty_cams = false;
-
-        // Optional local preview decoder (`ffmpeg` H.264 -> 240x180 RGBA)
-        let (prev_tx, prev_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(15);
-        if let (Some(gtx), Some(ctx)) = (gui_tx.clone(), egui_ctx.clone()) {
-            let stop_p = stop.clone();
-            thread::spawn(move || {
-                run_local_preview_decoder(stop_p, prev_rx, gtx, ctx);
-            });
-        }
+        let mut prev_tx_opt: Option<std::sync::mpsc::SyncSender<Vec<u8>>> = None;
 
         while !stop.load(Ordering::Relaxed) {
             if !cam_enabled.load(Ordering::Relaxed) {
-                if let Some(mut c) = child_opt.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
+                if let Some(p) = proc_opt.take() {
+                    p.stop_and_wait();
                 }
                 thread::sleep(Duration::from_millis(80));
                 continue;
             }
 
-            if !is_ffmpeg_available() {
+            if !is_video_call_media_available() {
                 if !warned_missing {
                     warned_missing = true;
                     crate::voip_log::line(
                         "VCAM",
-                        "ffmpeg not found in PATH or standard install dirs; camera capture unavailable",
+                        "neither ctdozlite-media-helper nor ffmpeg available; camera capture unavailable",
                     );
                     if let Some(ref gtx) = gui_tx {
                         let _ = gtx.send(crate::gui::GuiEvent::StatusUpdate(
-                            "⚠️ Không tìm thấy ffmpeg trong PATH để bật Camera (cài bằng: winget install Gyan.FFmpeg)".into(),
+                            "⚠️ Không tìm thấy ctdozlite-media-helper hoặc ffmpeg để bật Camera".into(),
                         ));
                     }
                     if let Some(ref ctx) = egui_ctx {
@@ -1387,147 +1849,224 @@ fn spawn_camera_capture_thread(
                 continue;
             }
 
-            if child_opt.is_none() || current_dev != desired {
-                if let Some(mut c) = child_opt.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
+            if proc_opt.is_none() || current_dev != desired {
+                if let Some(p) = proc_opt.take() {
+                    p.stop_and_wait();
                 }
                 current_dev = desired.clone();
                 stream_acc.clear();
 
-                let mut cmd = ffmpeg_command();
-                cmd.args(["-hide_banner", "-loglevel", "error"]);
-                #[cfg(target_os = "windows")]
-                cmd.args([
-                    "-f",
-                    "dshow",
-                    "-rtbufsize",
-                    "32M",
-                    "-i",
-                    &format!("video={current_dev}"),
-                ]);
-                #[cfg(target_os = "macos")]
-                cmd.args([
-                    "-f",
-                    "avfoundation",
-                    "-framerate",
-                    "30",
-                    "-i",
-                    &format!("{current_dev}:none"),
-                ]);
-                #[cfg(target_os = "linux")]
-                cmd.args(["-f", "v4l2", "-i", &current_dev]);
-                cmd.args([
-                    "-vf",
-                    "fps=15,scale=320:240:force_original_aspect_ratio=decrease,pad=320:240:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "ultrafast",
-                    "-tune",
-                    "zerolatency",
-                    "-profile:v",
-                    "baseline",
-                    "-level",
-                    "3.0",
-                    "-b:v",
-                    "260k",
-                    "-maxrate",
-                    "320k",
-                    "-bufsize",
-                    "640k",
-                    "-x264-params",
-                    "keyint=10:min-keyint=1:bframes=0:ref=1:cabac=0:sliced-threads=0:scenecut=0:aud=1:repeat-headers=1",
-                    "-f",
-                    "h264",
-                    "pipe:1",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-                match cmd.spawn() {
-                    Ok(mut c) => {
-                        warned_missing = false;
-                        spawn_ffmpeg_stderr_logger("VCAM", c.stderr.take());
-                        crate::voip_log::line(
-                            "VCAM",
-                            format!("started webcam capture: {current_dev}"),
-                        );
-                        let _ = want_keyframe.swap(false, Ordering::Relaxed);
-                        child_opt = Some(c);
-                    }
-                    Err(e) => {
-                        crate::voip_log::line(
-                            "VCAM",
-                            format!("webcam spawn failed ({current_dev}): {e}"),
-                        );
-                        if !current_dev.is_empty() && !failed_devs.contains(&current_dev) {
-                            failed_devs.push(current_dev.clone());
+                let use_helper =
+                    is_media_helper_available() && !helper_failed_devs.contains(&current_dev);
+                if use_helper {
+                    let with_preview = gui_tx.is_some() && egui_ctx.is_some();
+                    match spawn_helper_capture_process(&current_dev, with_preview) {
+                        Ok(Some(p)) => {
+                            warned_missing = false;
+                            crate::voip_log::line(
+                                "VCAM",
+                                format!("started media-helper webcam capture: {current_dev}"),
+                            );
+                            let _ = want_keyframe.swap(false, Ordering::Relaxed);
+                            proc_opt = Some(p);
                         }
-                        thread::sleep(Duration::from_millis(500));
-                        continue;
+                        Ok(None) | Err(_) => {
+                            crate::voip_log::line(
+                                "VCAM",
+                                format!("media-helper capture spawn failed ({current_dev})"),
+                            );
+                            if !helper_failed_devs.contains(&current_dev) {
+                                helper_failed_devs.push(current_dev.clone());
+                            }
+                            if !is_ffmpeg_available() && !failed_devs.contains(&current_dev) {
+                                failed_devs.push(current_dev.clone());
+                            }
+                            thread::sleep(Duration::from_millis(250));
+                            continue;
+                        }
                     }
+                } else if is_ffmpeg_available() {
+                    if prev_tx_opt.is_none() {
+                        if let (Some(gtx), Some(ctx)) = (gui_tx.clone(), egui_ctx.clone()) {
+                            let (ptx, prx) = std::sync::mpsc::sync_channel::<Vec<u8>>(15);
+                            let stop_p = stop.clone();
+                            thread::spawn(move || {
+                                run_local_preview_decoder(stop_p, prx, gtx, ctx);
+                            });
+                            prev_tx_opt = Some(ptx);
+                        }
+                    }
+                    match spawn_ffmpeg_capture_process(&current_dev) {
+                        Ok(p) => {
+                            warned_missing = false;
+                            crate::voip_log::line(
+                                "VCAM",
+                                format!("started ffmpeg webcam capture: {current_dev}"),
+                            );
+                            let _ = want_keyframe.swap(false, Ordering::Relaxed);
+                            proc_opt = Some(p);
+                        }
+                        Err(e) => {
+                            crate::voip_log::line(
+                                "VCAM",
+                                format!("webcam spawn failed ({current_dev}): {e}"),
+                            );
+                            if !current_dev.is_empty() && !failed_devs.contains(&current_dev) {
+                                failed_devs.push(current_dev.clone());
+                            }
+                            thread::sleep(Duration::from_millis(500));
+                            continue;
+                        }
+                    }
+                } else {
+                    if !current_dev.is_empty() && !failed_devs.contains(&current_dev) {
+                        failed_devs.push(current_dev.clone());
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                    continue;
                 }
             }
 
-            let Some(child) = &mut child_opt else {
+            let Some(proc_state) = &mut proc_opt else {
                 continue;
             };
-            let Some(stdout) = &mut child.stdout else {
-                child_opt = None;
+            if proc_state.backend == CaptureBackend::MediaHelper
+                && want_keyframe.swap(false, Ordering::Relaxed)
+            {
+                if let Some(ref mut stdin) = proc_state.stdin {
+                    if stdin.write_all(b"K").is_err() || stdin.flush().is_err() {
+                        proc_state.stdin = None;
+                    }
+                }
+            }
+            let Some(stdout) = &mut proc_state.child.stdout else {
+                if let Some(p) = proc_opt.take() {
+                    p.stop_and_wait();
+                }
                 continue;
             };
             match stdout.read(&mut read_buf) {
                 Ok(0) | Err(_) => {
-                    let _ = child.kill();
-                    let status = child.wait().ok();
-                    child_opt = None;
-                    if stream_acc.is_empty()
-                        && !current_dev.is_empty()
-                        && !failed_devs.contains(&current_dev)
-                    {
-                        crate::voip_log::line(
-                            "VCAM",
-                            format!(
-                                "webcam device produced 0 bytes (exit={status:?}), marking failed: {current_dev}"
-                            ),
-                        );
-                        failed_devs.push(current_dev.clone());
+                    drop(proc_state.stdin.take());
+                    let _ = proc_state.child.kill();
+                    let status = proc_state.child.wait().ok();
+                    let backend = proc_state.backend;
+                    let produced_au = proc_state.produced_au;
+                    proc_opt = None;
+                    if !produced_au && !current_dev.is_empty() {
+                        if backend == CaptureBackend::MediaHelper {
+                            if !helper_failed_devs.contains(&current_dev) {
+                                helper_failed_devs.push(current_dev.clone());
+                            }
+                            if is_ffmpeg_available() {
+                                crate::voip_log::line(
+                                    "VCAM",
+                                    format!(
+                                        "media-helper produced 0 frames (exit={status:?}), falling back to ffmpeg: {current_dev}"
+                                    ),
+                                );
+                            } else if !failed_devs.contains(&current_dev) {
+                                crate::voip_log::line(
+                                    "VCAM",
+                                    format!(
+                                        "media-helper produced 0 frames (exit={status:?}), marking failed: {current_dev}"
+                                    ),
+                                );
+                                failed_devs.push(current_dev.clone());
+                            }
+                        } else if stream_acc.is_empty() && !failed_devs.contains(&current_dev) {
+                            crate::voip_log::line(
+                                "VCAM",
+                                format!(
+                                    "webcam device produced 0 bytes (exit={status:?}), marking failed: {current_dev}"
+                                ),
+                            );
+                            failed_devs.push(current_dev.clone());
+                        }
                     } else if !stop.load(Ordering::Relaxed) && cam_enabled.load(Ordering::Relaxed) {
                         crate::voip_log::line(
                             "VCAM",
-                            format!("webcam ffmpeg stream closed unexpectedly (dev={current_dev}, exit={status:?})"),
+                            format!("webcam capture stream closed unexpectedly (dev={current_dev}, exit={status:?})"),
                         );
                     }
                     thread::sleep(Duration::from_millis(250));
                 }
                 Ok(n) => {
                     stream_acc.extend_from_slice(&read_buf[..n]);
-                    while let Some(pos) = find_aud_delimiter(&stream_acc, 6) {
-                        let chunk = stream_acc[..pos].to_vec();
-                        stream_acc.drain(..pos);
-                        let clean = strip_leading_aud(&chunk);
-                        if !clean.is_empty() {
-                            if let Ok(mut sh) = SHARED_CAM_H264.lock() {
-                                sh.0 = sh.0.wrapping_add(1);
-                                if au_has_idr(&clean) {
-                                    sh.2 = clean.clone();
+                    if proc_state.backend == CaptureBackend::MediaHelper {
+                        let mut framed_err: Option<&'static str> = None;
+                        loop {
+                            match drain_next_czmh_frame(&mut stream_acc) {
+                                Ok(Some(frame)) => match frame.kind {
+                                    CzmhFrameKind::H264Au => {
+                                        if publish_captured_cam_au(
+                                            &frame.payload,
+                                            &cam_au_tx,
+                                            None,
+                                        ) {
+                                            proc_state.produced_au = true;
+                                        }
+                                    }
+                                    CzmhFrameKind::PreviewRgba => {
+                                        if let (Some(ref gtx), Some(ref ctx)) =
+                                            (&gui_tx, &egui_ctx)
+                                        {
+                                            emit_local_preview_rgba(
+                                                gtx,
+                                                ctx,
+                                                frame.width as usize,
+                                                frame.height as usize,
+                                                &frame.payload,
+                                            );
+                                        }
+                                    }
+                                },
+                                Ok(None) => break,
+                                Err(err) => {
+                                    framed_err = Some(err);
+                                    break;
                                 }
-                                sh.1 = clean.clone();
                             }
-                            let _ = prev_tx.try_send(clean.clone());
-                            let _ = cam_au_tx.try_send(clean);
                         }
-                    }
-                    if stream_acc.len() > 262_144 {
-                        stream_acc.clear();
+                        if let Some(err) = framed_err {
+                            crate::voip_log::line(
+                                "VCAM",
+                                format!(
+                                    "media-helper framed stream error (dev={current_dev}): {err}"
+                                ),
+                            );
+                            let produced_au = proc_state.produced_au;
+                            if let Some(p) = proc_opt.take() {
+                                p.stop_and_wait();
+                            }
+                            stream_acc.clear();
+                            if !produced_au && !current_dev.is_empty() {
+                                if !helper_failed_devs.contains(&current_dev) {
+                                    helper_failed_devs.push(current_dev.clone());
+                                }
+                                if !is_ffmpeg_available() && !failed_devs.contains(&current_dev) {
+                                    failed_devs.push(current_dev.clone());
+                                }
+                            }
+                            thread::sleep(Duration::from_millis(250));
+                        }
+                    } else {
+                        while let Some(pos) = find_aud_delimiter(&stream_acc, 6) {
+                            let chunk = stream_acc[..pos].to_vec();
+                            stream_acc.drain(..pos);
+                            if publish_captured_cam_au(&chunk, &cam_au_tx, prev_tx_opt.as_ref()) {
+                                proc_state.produced_au = true;
+                            }
+                        }
+                        if stream_acc.len() > 262_144 {
+                            stream_acc.clear();
+                        }
                     }
                 }
             }
         }
-        if let Some(mut c) = child_opt.take() {
-            let _ = c.kill();
+        if let Some(p) = proc_opt.take() {
+            p.stop_and_wait();
         }
     });
 }
@@ -1756,6 +2295,24 @@ fn emit_sticker_image_failed(gui_tx: &Option<VideoFrameTx>, key: String) {
     }
 }
 
+fn emit_local_preview_rgba(
+    gui_tx: &VideoFrameTx,
+    egui_ctx: &eframe::egui::Context,
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+) {
+    let Some(expected) = width.checked_mul(height).and_then(|px| px.checked_mul(4)) else {
+        return;
+    };
+    if width == 0 || height == 0 || rgba.len() < expected {
+        return;
+    }
+    let (cw, ch, cropped) = trim_black_borders(&rgba[..expected], width, height);
+    let img = eframe::egui::ColorImage::from_rgba_unmultiplied([cw, ch], &cropped);
+    emit_sticker_image_ready(gui_tx, egui_ctx, "call_local_video".to_string(), img);
+}
+
 fn run_local_preview_decoder(
     stop: Arc<AtomicBool>,
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
@@ -1817,7 +2374,7 @@ fn run_local_preview_decoder(
         }
     };
     crate::voip_log::line("LPDEC", "ffmpeg local preview decoder started");
-    spawn_ffmpeg_stderr_logger("LPDEC", child.stderr.take());
+    spawn_child_stderr_logger("LPDEC", "ffmpeg", child.stderr.take());
     let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();
         let _ = child.wait();
@@ -1853,9 +2410,7 @@ fn run_local_preview_decoder(
     let mut frame = vec![0u8; PREV_BYTES];
     while !stop.load(Ordering::Relaxed) {
         if stdout.read_exact(&mut frame).is_ok() {
-            let (cw, ch, cropped) = trim_black_borders(&frame, PREV_W, PREV_H);
-            let img = eframe::egui::ColorImage::from_rgba_unmultiplied([cw, ch], &cropped);
-            emit_sticker_image_ready(&gui_tx, &egui_ctx, "call_local_video".to_string(), img);
+            emit_local_preview_rgba(&gui_tx, &egui_ctx, PREV_W, PREV_H, &frame);
         } else {
             if !stop.load(Ordering::Relaxed) {
                 crate::voip_log::line("LPDEC", "ffmpeg local preview stdout closed early");
@@ -2998,6 +3553,65 @@ fn trim_black_borders(rgba: &[u8], w: usize, h: usize) -> (usize, usize, Vec<u8>
     (cw, ch, out)
 }
 
+fn spawn_video_decoder_child(prefer_helper: bool) -> Option<(std::process::Child, bool)> {
+    use std::process::Stdio;
+    if prefer_helper && is_media_helper_available() {
+        if let Some(mut cmd) = media_helper_command() {
+            cmd.args(["decode", "--width", "640", "--height", "480"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            match cmd.spawn() {
+                Ok(c) => return Some((c, true)),
+                Err(e) => {
+                    crate::voip_log::line("VDEC", format!("media-helper spawn failed: {e}"));
+                }
+            }
+        }
+    }
+    if !is_ffmpeg_available() {
+        return None;
+    }
+    let mut cmd = ffmpeg_command();
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-flags",
+        "low_delay",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "0",
+        "-f",
+        "h264",
+        "-i",
+        "pipe:0",
+        "-vf",
+        "scale=640:480:force_original_aspect_ratio=decrease:flags=lanczos,pad=640:480:(ow-iw)/2:(oh-ih)/2:black",
+        "-fps_mode",
+        "passthrough",
+        "-pix_fmt",
+        "rgba",
+        "-f",
+        "rawvideo",
+        "pipe:1",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    match cmd.spawn() {
+        Ok(c) => Some((c, false)),
+        Err(e) => {
+            crate::voip_log::line("VDEC", format!("ffmpeg spawn failed: {e}"));
+            None
+        }
+    }
+}
+
+/// Decode incoming H.264 Annex-B access units into `640x480` RGBA frames, preferring
+/// `ctdozlite-media-helper decode` and falling back to `ffmpeg` if unavailable or failing early.
 fn run_h264_ffmpeg_decoder(
     stop: Arc<AtomicBool>,
     h264_rx: std::sync::mpsc::Receiver<Vec<u8>>,
@@ -3007,59 +3621,24 @@ fn run_h264_ffmpeg_decoder(
     tex_key: String,
 ) {
     use std::io::{Read, Write};
-    use std::process::{Child, Stdio};
     use std::sync::atomic::AtomicU64;
 
     const VID_W: usize = 640;
     const VID_H: usize = 480;
     const FRAME_BYTES: usize = VID_W * VID_H * 4;
 
-    fn spawn_ffmpeg_h264_child() -> Option<Child> {
-        let mut cmd = ffmpeg_command();
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "warning",
-            "-flags",
-            "low_delay",
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "0",
-            "-f",
-            "h264",
-            "-i",
-            "pipe:0",
-            "-vf",
-            "scale=640:480:force_original_aspect_ratio=decrease:flags=lanczos,pad=640:480:(ow-iw)/2:(oh-ih)/2:black",
-            "-fps_mode",
-            "passthrough",
-            "-pix_fmt",
-            "rgba",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-        match cmd.spawn() {
-            Ok(c) => Some(c),
-            Err(e) => {
-                crate::voip_log::line("VDEC", format!("ffmpeg spawn failed: {e}"));
-                None
-            }
-        }
-    }
-
     let decoded_counter = Arc::new(AtomicU64::new(0));
+    let mut prefer_helper = is_media_helper_available();
+    let mut ffmpeg_zero_frame_restarts: u32 = 0;
+
     while !stop.load(Ordering::Relaxed) {
         synced.store(false, Ordering::Relaxed);
-        let Some(mut child) = spawn_ffmpeg_h264_child() else {
+        let dec_before_attempt = decoded_counter.load(Ordering::Relaxed);
+        let Some((mut child, is_helper)) = spawn_video_decoder_child(prefer_helper) else {
             return;
         };
-        crate::voip_log::line("VDEC", "ffmpeg decoder started");
+        let proc_label = if is_helper { "media-helper" } else { "ffmpeg" };
+        crate::voip_log::line("VDEC", format!("{proc_label} decoder started"));
         let Some(mut stdin) = child.stdin.take() else {
             let _ = child.kill();
             return;
@@ -3068,30 +3647,15 @@ fn run_h264_ffmpeg_decoder(
             let _ = child.kill();
             return;
         };
-        if let Some(mut stderr) = child.stderr.take() {
-            thread::spawn(move || {
-                let mut buf = [0u8; 512];
-                let mut lines = 0u32;
-                while let Ok(n) = stderr.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    lines += 1;
-                    if lines <= 20 {
-                        crate::voip_log::line(
-                            "VDEC",
-                            format!("ffmpeg: {}", String::from_utf8_lossy(&buf[..n]).trim()),
-                        );
-                    }
-                }
-            });
-        }
+        spawn_child_stderr_logger("VDEC", proc_label, child.stderr.take());
 
         let stop_reader = stop.clone();
         let gui_tx_r = gui_tx.clone();
         let egui_ctx_r = egui_ctx.clone();
         let tex_key_r = tex_key.clone();
         let dec_cnt_r = decoded_counter.clone();
+        let reader_exited = Arc::new(AtomicBool::new(false));
+        let reader_exited_r = reader_exited.clone();
         let reader_handle = thread::spawn(move || {
             let mut raw_frame = vec![0u8; FRAME_BYTES];
             while !stop_reader.load(Ordering::Relaxed) {
@@ -3113,6 +3677,7 @@ fn run_h264_ffmpeg_decoder(
                     break;
                 }
             }
+            reader_exited_r.store(true, Ordering::Release);
         });
 
         let mut fed = 0u64;
@@ -3122,6 +3687,10 @@ fn run_h264_ffmpeg_decoder(
         let mut restart_decoder = false;
 
         while !stop.load(Ordering::Relaxed) {
+            if reader_exited.load(Ordering::Acquire) {
+                restart_decoder = true;
+                break;
+            }
             match h264_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(nal) => {
                     if !synced.load(Ordering::Relaxed) {
@@ -3159,7 +3728,7 @@ fn run_h264_ffmpeg_decoder(
                         if fed_without_decode >= 22 {
                             crate::voip_log::line(
                                 "VDEC",
-                                format!("decoder stalled ({fed_without_decode} AUs with 0 output frames), requesting PLI & restarting ffmpeg"),
+                                format!("decoder stalled ({fed_without_decode} AUs with 0 output frames), requesting PLI & restarting {proc_label}"),
                             );
                             synced.store(false, Ordering::Relaxed);
                             restart_decoder = true;
@@ -3168,12 +3737,12 @@ fn run_h264_ffmpeg_decoder(
                     }
 
                     let norm_nal = normalize_annexb_au_4byte(&nal);
-                    // Write the normalized access unit followed by an AUD delimiter so ffmpeg's
-                    // H.264 parser knows the access unit is complete and emits the frame immediately.
+                    // Write the normalized access unit followed by an AUD delimiter so the decoder
+                    // knows the access unit is complete and emits the frame immediately.
                     if stdin.write_all(&norm_nal).is_err() || stdin.write_all(H264_AUD).is_err() {
                         crate::voip_log::line(
                             "VDEC",
-                            format!("ffmpeg stdin closed after {fed} access units"),
+                            format!("{proc_label} stdin closed after {fed} access units"),
                         );
                         restart_decoder = true;
                         break;
@@ -3181,7 +3750,10 @@ fn run_h264_ffmpeg_decoder(
                     let _ = stdin.flush();
                     fed += 1;
                     if fed == 1 || fed % 100 == 0 {
-                        crate::voip_log::line("VDEC", format!("fed {fed} access units to ffmpeg"));
+                        crate::voip_log::line(
+                            "VDEC",
+                            format!("fed {fed} access units to {proc_label}"),
+                        );
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -3198,6 +3770,26 @@ fn run_h264_ffmpeg_decoder(
         let _ = reader_handle.join();
         if !restart_decoder || stop.load(Ordering::Relaxed) {
             break;
+        }
+        let decoded_this_attempt = decoded_counter.load(Ordering::Relaxed) > dec_before_attempt;
+        if is_helper && !decoded_this_attempt {
+            crate::voip_log::line(
+                "VDEC",
+                "media-helper decoder exited before decoding frames; falling back to ffmpeg",
+            );
+            prefer_helper = false;
+        } else if !is_helper && !decoded_this_attempt && reader_exited.load(Ordering::Acquire) {
+            ffmpeg_zero_frame_restarts += 1;
+            if ffmpeg_zero_frame_restarts >= 3 {
+                crate::voip_log::line(
+                    "VDEC",
+                    "ffmpeg decoder exited repeatedly with 0 frames; stopping decoder",
+                );
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        } else {
+            ffmpeg_zero_frame_restarts = 0;
         }
     }
     crate::voip_log::line(

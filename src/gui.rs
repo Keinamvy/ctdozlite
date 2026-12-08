@@ -3653,15 +3653,15 @@ fn push_thread_chat_notification(
 }
 
 impl ZaloGuiApp {
-    /// Checks FFmpeg availability and discovered camera devices, displaying a distinct toast
-    /// when FFmpeg is absent versus when no local camera device is detected.
+    /// Checks video-call media backend availability and discovered camera devices, displaying
+    /// a distinct toast when neither `ctdozlite-media-helper` nor FFmpeg is ready versus when no camera exists.
     pub(super) fn probe_local_camera_readiness(&mut self, call_start: bool) -> CameraReadiness {
-        let ff_ok = crate::media::is_ffmpeg_available();
-        if !ff_ok {
+        let media_ok = crate::media::is_video_call_media_available();
+        if !media_ok {
             let msg = if call_start {
-                "⚠️ Không tìm thấy ffmpeg để bật Camera (cài bằng: winget install Gyan.FFmpeg hoặc đặt FFMPEG_PATH)"
+                "⚠️ Không tìm thấy ctdozlite-media-helper hoặc ffmpeg để bật Camera"
             } else {
-                "⚠️ Cần cài đặt ffmpeg để bật Camera (winget install Gyan.FFmpeg hoặc đặt FFMPEG_PATH)"
+                "⚠️ Cần cài đặt ctdozlite-media-helper hoặc ffmpeg để bật Camera"
             };
             self.show_toast(msg);
             return CameraReadiness::MissingFfmpeg;
@@ -6559,7 +6559,8 @@ impl ZaloGuiApp {
                         .unwrap_or(caller_name);
                     self.status_msg =
                         incoming_call_status_text(self.app_locked, &resolved_name, is_video);
-                    let cam_enabled = if is_video && crate::media::is_ffmpeg_available() {
+                    let cam_enabled =
+                        if is_video && crate::media::is_video_call_media_available() {
                         let (_, cams, scanning) =
                             crate::media::list_media_devices_nonblocking(false);
                         incoming_initial_cam_enabled(true, true, &cams, scanning)
