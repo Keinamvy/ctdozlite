@@ -27,6 +27,13 @@
 //! `e` → [`ZprotoHost::generate_keypair`], `j` → [`ZprotoHost::decrypt_metadata`],
 //! `i` → [`ZprotoHost::decrypt_message`], `O` → [`ZprotoHost::calculate_agreement`].
 
+use anyhow::Result;
+
+/// Folder inside the data folder where a user can drop `libzproto_wasm_bg.*.wasm`.
+pub const WASM_DATA_SUBDIR: &str = "zproto";
+
+#[cfg(feature = "wasm-zproto")]
+mod wasm_impl {
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
@@ -34,12 +41,11 @@ use anyhow::{Result, anyhow};
 use sha2::{Digest, Sha256};
 use wasmtime::{Caller, Engine, Extern, Func, Instance, Linker, Memory, Module, Store, Val};
 
+use super::{DecryptedMeta, DecryptedMsg, WASM_DATA_SUBDIR};
+
 static COMPILED_MODULE: Mutex<Option<([u8; 32], Module)>> = Mutex::new(None);
 
 // WASM location (same order as scripts/sync_v2_helper.js findWasm)
-
-/// Folder inside the data folder where a user can drop `libzproto_wasm_bg.*.wasm`.
-pub const WASM_DATA_SUBDIR: &str = "zproto";
 
 /// Locate `libzproto_wasm_bg.*.wasm` without bundling it in the repo.
 /// Search order: `CTDOZLITE_ZPROTO_WASM` absolute path, installed Zalo PC,
@@ -1165,6 +1171,10 @@ impl ZprotoHost {
         Ok(DecryptedMsg { session_id, plaintext })
     }
 }
+}
+
+#[cfg(feature = "wasm-zproto")]
+pub use wasm_impl::{ZprotoHost, find_wasm_path};
 
 
 #[derive(Debug)]
@@ -1192,6 +1202,7 @@ pub enum SyncV2Crypto {
     #[default]
     PureRust,
     /// Optional `wasmtime` fallback hosting `libzproto_wasm_bg.*.wasm`.
+    #[cfg(feature = "wasm-zproto")]
     Wasm(Box<ZprotoHost>),
 }
 
@@ -1206,17 +1217,20 @@ impl SyncV2Crypto {
     }
 
     /// Constructs a `wasmtime`-backed provider wrapping an already-loaded [`ZprotoHost`].
+    #[cfg(feature = "wasm-zproto")]
     #[must_use]
     pub fn wasm(host: ZprotoHost) -> Self {
         Self::Wasm(Box::new(host))
     }
 
     /// Selects the `wasmtime` fallback only when `CTDOZLITE_ZPROTO_WASM` points to a
-    /// loadable `.wasm` file; otherwise returns [`SyncV2Crypto::PureRust`].
+    /// loadable `.wasm` file and the `wasm-zproto` feature is enabled; otherwise returns
+    /// [`SyncV2Crypto::PureRust`].
     #[must_use]
     pub fn from_env_or_pure_rust() -> Self {
+        #[cfg(feature = "wasm-zproto")]
         if let Ok(path) = std::env::var("CTDOZLITE_ZPROTO_WASM") {
-            let p = PathBuf::from(path);
+            let p = std::path::PathBuf::from(path);
             if p.is_file() {
                 if let Ok(host) = ZprotoHost::load_from(&p) {
                     return Self::Wasm(Box::new(host));
@@ -1242,6 +1256,7 @@ impl SyncV2Crypto {
                 let kp = crate::sync_v2_crypto::SyncCurveKeyPair::generate()?;
                 Ok((kp.pub_key_33.to_vec(), kp.priv_key_32.to_vec()))
             }
+            #[cfg(feature = "wasm-zproto")]
             Self::Wasm(host) => host.generate_keypair(),
         }
     }
@@ -1253,6 +1268,7 @@ impl SyncV2Crypto {
     pub fn calculate_agreement(&self, sk: &[u8], pk: &[u8]) -> Result<Vec<u8>> {
         match self {
             Self::PureRust => Ok(crate::sync_v2_crypto::calculate_agreement(sk, pk)?.to_vec()),
+            #[cfg(feature = "wasm-zproto")]
             Self::Wasm(host) => host.calculate_agreement(sk, pk),
         }
     }
@@ -1261,6 +1277,7 @@ impl SyncV2Crypto {
     ///
     /// # Errors
     /// Returns an error if key material is invalid, XEdDSA verification fails, or AEAD decryption fails.
+    #[allow(unused_variables)]
     pub fn decrypt_metadata(
         &self,
         chunk: &[u8],
@@ -1289,6 +1306,7 @@ impl SyncV2Crypto {
                     session_record: record.encode_proto(),
                 })
             }
+            #[cfg(feature = "wasm-zproto")]
             Self::Wasm(host) => {
                 host.decrypt_metadata(chunk, ik_pub, ik_priv, ek_priv, session_record)
             }
@@ -1311,6 +1329,7 @@ impl SyncV2Crypto {
                     plaintext,
                 })
             }
+            #[cfg(feature = "wasm-zproto")]
             Self::Wasm(host) => host.decrypt_message(chunk, session_record),
         }
     }
