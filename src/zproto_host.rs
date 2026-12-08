@@ -1181,23 +1181,144 @@ pub struct DecryptedMsg {
     pub plaintext: Vec<u8>,
 }
 
+/// Unified Sync V2 cryptographic facade.
+///
+/// Defaults to pure-Rust cryptography ([`crate::sync_v2_crypto`]) so Sync V2 works
+/// out of the box on Linux, macOS, and Windows without an external `.wasm` binary.
+/// [`ZprotoHost`] remains available as an optional diagnostic or parity fallback.
+#[derive(Debug, Default)]
+pub enum SyncV2Crypto {
+    /// Default pure-Rust cryptographic implementation (`crate::sync_v2_crypto`).
+    #[default]
+    PureRust,
+    /// Optional `wasmtime` fallback hosting `libzproto_wasm_bg.*.wasm`.
+    Wasm(Box<ZprotoHost>),
+}
+
+/// Alias for [`SyncV2Crypto`] matching ADR-0004 provider naming.
+pub type SyncV2CryptoProvider = SyncV2Crypto;
+
+impl SyncV2Crypto {
+    /// Constructs the default pure-Rust Sync V2 crypto provider.
+    #[must_use]
+    pub fn pure_rust() -> Self {
+        Self::PureRust
+    }
+
+    /// Constructs a `wasmtime`-backed provider wrapping an already-loaded [`ZprotoHost`].
+    #[must_use]
+    pub fn wasm(host: ZprotoHost) -> Self {
+        Self::Wasm(Box::new(host))
+    }
+
+    /// Selects the `wasmtime` fallback only when `CTDOZLITE_ZPROTO_WASM` points to a
+    /// loadable `.wasm` file; otherwise returns [`SyncV2Crypto::PureRust`].
+    #[must_use]
+    pub fn from_env_or_pure_rust() -> Self {
+        if let Ok(path) = std::env::var("CTDOZLITE_ZPROTO_WASM") {
+            let p = PathBuf::from(path);
+            if p.is_file() {
+                if let Ok(host) = ZprotoHost::load_from(&p) {
+                    return Self::Wasm(Box::new(host));
+                }
+            }
+        }
+        Self::PureRust
+    }
+
+    /// Returns `true` when backed by pure-Rust cryptography.
+    #[must_use]
+    pub fn is_pure_rust(&self) -> bool {
+        matches!(self, Self::PureRust)
+    }
+
+    /// Generates a clamped Curve25519 keypair returning `(pub_key_33, priv_key_32)`.
+    ///
+    /// # Errors
+    /// Returns an error if OS entropy or the optional WASM backend fails.
+    pub fn generate_keypair(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        match self {
+            Self::PureRust => {
+                let kp = crate::sync_v2_crypto::SyncCurveKeyPair::generate()?;
+                Ok((kp.pub_key_33.to_vec(), kp.priv_key_32.to_vec()))
+            }
+            Self::Wasm(host) => host.generate_keypair(),
+        }
+    }
+
+    /// Computes a 32-byte X25519 shared agreement from `sk` and `pk`.
+    ///
+    /// # Errors
+    /// Returns an error if key lengths/prefixes are invalid or the optional WASM backend fails.
+    pub fn calculate_agreement(&self, sk: &[u8], pk: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::PureRust => Ok(crate::sync_v2_crypto::calculate_agreement(sk, pk)?.to_vec()),
+            Self::Wasm(host) => host.calculate_agreement(sk, pk),
+        }
+    }
+
+    /// Decrypts a Sync V2 `MetadataProto` frame (`batchType == 2`), returning [`DecryptedMeta`].
+    ///
+    /// # Errors
+    /// Returns an error if key material is invalid, XEdDSA verification fails, or AEAD decryption fails.
+    pub fn decrypt_metadata(
+        &self,
+        chunk: &[u8],
+        ik_pub: &[u8],
+        ik_priv: &[u8],
+        ek_priv: &[u8],
+        session_record: Option<&[u8]>,
+    ) -> Result<DecryptedMeta> {
+        match self {
+            Self::PureRust => {
+                use base64::Engine as _;
+                let receiver_ik =
+                    crate::sync_v2_crypto::SyncCurveKeyPair::from_raw_parts(ik_pub, ik_priv)?;
+                let receiver_ek =
+                    crate::sync_v2_crypto::SyncCurveKeyPair::from_private_slice(ek_priv)?;
+                let (record, plaintext, sender_ik) =
+                    crate::sync_v2_crypto::decrypt_metadata_cipher_with_sender(
+                        chunk,
+                        &receiver_ik,
+                        &receiver_ek,
+                    )?;
+                Ok(DecryptedMeta {
+                    session_id: record.session_id_base64(),
+                    plaintext,
+                    sender_identity: base64::engine::general_purpose::STANDARD.encode(&sender_ik),
+                    session_record: record.encode_proto(),
+                })
+            }
+            Self::Wasm(host) => {
+                host.decrypt_metadata(chunk, ik_pub, ik_priv, ek_priv, session_record)
+            }
+        }
+    }
+
+    /// Decrypts a Sync V2 `Message` frame (`batchType == 1`) under an encoded `SessionProto`.
+    ///
+    /// # Errors
+    /// Returns an error if `session_record` is malformed or AEAD decryption fails.
+    pub fn decrypt_message(&self, chunk: &[u8], session_record: &[u8]) -> Result<DecryptedMsg> {
+        match self {
+            Self::PureRust => {
+                let record =
+                    crate::sync_v2_crypto::Sync2SessionRecord::decode_proto(session_record)?;
+                let plaintext =
+                    crate::sync_v2_crypto::decrypt_message_cipher(chunk, &record)?;
+                Ok(DecryptedMsg {
+                    session_id: record.session_id_base64(),
+                    plaintext,
+                })
+            }
+            Self::Wasm(host) => host.decrypt_message(chunk, session_record),
+        }
+    }
+}
+
 /// Split `[u32 LE len][chunk]...` framing (HistoryCodec `_split`).
 /// Pure Rust port of `splitFrames` in `scripts/sync_v2_helper.js`.
 pub fn split_frames(blob: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut chunks = Vec::new();
-    let mut pos = 0;
-    while pos < blob.len() {
-        if blob.len() - pos < 4 {
-            anyhow::bail!("Truncated frame header");
-        }
-        let len =
-            u32::from_le_bytes([blob[pos], blob[pos + 1], blob[pos + 2], blob[pos + 3]]) as usize;
-        pos += 4;
-        if len == 0 || len > blob.len() - pos {
-            anyhow::bail!("Invalid frame length");
-        }
-        chunks.push(blob[pos..pos + len].to_vec());
-        pos += len;
-    }
-    Ok(chunks)
+    crate::sync_v2_crypto::split_sync_v2_frames(blob)
+        .map(|frames| frames.into_iter().map(|f| f.to_vec()).collect())
 }
