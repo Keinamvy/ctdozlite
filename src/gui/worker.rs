@@ -59,17 +59,32 @@ async fn process_sync_v2_msg_batch(
             }
         }
         Err(e) => {
+            let err_str = e.to_string();
+            let err_lower = err_str.to_lowercase();
+            let reason = if err_lower.contains("metadata")
+                || err_lower.contains("session record")
+                || err_lower.contains("khóa phiên")
+            {
+                crate::sync_state::SyncFailureReason::SessionRecordTimeout
+            } else if err_lower.contains("http")
+                || err_lower.contains("timeout")
+                || err_lower.contains("tải")
+                || err_lower.contains("connect")
+                || err_lower.contains("dns")
+            {
+                crate::sync_state::SyncFailureReason::BatchTimeout
+            } else {
+                crate::sync_state::SyncFailureReason::CryptoError
+            };
             let _ = crate::sync_state::SyncSessionRegistry::global().with_session_mut(
                 sync_id,
                 |st| {
-                    st.record_batch_import_failure(
-                        crate::sync_state::SyncFailureReason::CryptoError,
-                    );
+                    st.record_batch_import_failure(reason);
                 },
             );
             drop(inflight);
-            crate::logger::log_sync(&format!("msg FAIL: sync={} err={}", sync_id, e));
-            let err = format!("⚠️ Lỗi giải mã tin nhắn Sync v2 ({sync_id}): {e}");
+            crate::logger::log_sync(&format!("msg FAIL: sync={} err={}", sync_id, err_str));
+            let err = format!("⚠️ Lỗi giải mã tin nhắn Sync v2 ({sync_id}): {err_str}");
             if session_matches_active(s) {
                 let _ = gui_tx.send(GuiEvent::StatusUpdate(err));
             }

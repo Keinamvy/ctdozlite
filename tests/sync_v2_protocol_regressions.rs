@@ -1049,6 +1049,28 @@ fn state_machine_orders_out_of_order_batches_handles_v1_fallback_and_registry_re
         .expect("ok ACK");
     assert!(resolved.is_ok());
 
+    // Nested /data/error_code=211 inside top-level error_code=0 resolves as ServerError(211).
+    let mut rx_nested = register_sync_ack_waiter("req_590_nested_211");
+    assert!(complete_sync_ack_from_payload(
+        CMD_SYNC_REQUEST,
+        &json!({
+            "error_code": 0,
+            "data": "{\"data\":{\"reqId\":\"req_590_nested_211\",\"error_code\":211}}"
+        })
+    ));
+    let nested_err = rx_nested
+        .try_recv()
+        .expect("ACK delivered")
+        .expect_err("must fail with 211");
+    assert!(matches!(
+        nested_err,
+        WsSyncAckError::ServerError {
+            error_code: 211,
+            ..
+        }
+    ));
+    assert!(nested_err.is_v1_fallback_error());
+
     let mut rx_waiter_closed = register_sync_ack_waiter("req_590_test_close");
     assert!(clear_pending_sync_ack_waiters() >= 1);
     let closed_err = rx_waiter_closed
@@ -1254,19 +1276,4 @@ fn sync_v2_error_only_grace_expiry_and_nested_ack_errors() {
         unidx.step(),
         &SyncSessionStep::Failed(SyncFailureReason::CryptoError)
     );
-
-    // Nested /data/error_code=211 inside top-level error_code=0 resolves as ServerError(211).
-    let mut rx_nested = register_sync_ack_waiter("req_590_nested_211");
-    assert!(complete_sync_ack_from_payload(
-        CMD_SYNC_REQUEST,
-        &json!({
-            "error_code": 0,
-            "data": "{\"data\":{\"reqId\":\"req_590_nested_211\",\"error_code\":211}}"
-        })
-    ));
-    let nested_err = rx_nested
-        .try_recv()
-        .expect("ACK delivered")
-        .expect_err("must fail with 211");
-    assert!(nested_err.is_v1_fallback_error());
 }
