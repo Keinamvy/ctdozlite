@@ -5751,10 +5751,14 @@ pub(super) fn render_chat_bubble(
         } else {
             0.0_f32
         };
-        let ts_min_w = if show_timestamp && is_latest_outgoing && msg.is_outgoing {
-            96.0_f32
+        let ts_min_w = if show_timestamp {
+            if is_latest_outgoing && msg.is_outgoing {
+                96.0_f32
+            } else {
+                44.0_f32
+            }
         } else {
-            44.0_f32
+            0.0_f32
         };
         text_w
             .max(quote_w)
@@ -6009,7 +6013,7 @@ pub(super) fn render_chat_bubble(
                     loading_stickers,
                 );
             } else {
-                ui.add_space(30.0);
+                let _ = ui.allocate_exact_size(Vec2::new(30.0, 0.0), Sense::hover());
             }
 
             let fill = if has_sticker || is_frameless_photo {

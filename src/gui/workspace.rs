@@ -6006,15 +6006,15 @@ impl ZaloGuiApp {
                                                     crate::chat::FriendshipStatus::Friend => {
                                                         match cur_onl {
                                                             Some((true, lbl)) if !lbl.is_empty() => (
-                                                                format!("Đã kết bạn · {lbl}"),
+                                                                lbl.clone(),
                                                                 pal.accent_online,
                                                             ),
                                                             Some((false, lbl)) if !lbl.is_empty() => (
-                                                                format!("Đã kết bạn · {lbl}"),
+                                                                lbl.clone(),
                                                                 pal.text_secondary,
                                                             ),
                                                             _ => (
-                                                                "Đã kết bạn".into(),
+                                                                String::new(),
                                                                 pal.text_secondary,
                                                             ),
                                                         }
@@ -6049,23 +6049,25 @@ impl ZaloGuiApp {
                                                     }
                                                 }
                                             };
-                                        let sub_resp = ui.add(
-                                            egui::Label::new(
-                                                RichText::new(sub_status_lbl)
-                                                    .size(11.6)
-                                                    .color(sub_status_col),
-                                            )
-                                            .truncate()
-                                            .sense(if is_group { egui::Sense::click() } else { egui::Sense::hover() }),
-                                        );
-                                        if is_group {
-                                            let sub_resp = sub_resp
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .on_hover_text("Xem thông tin và thành viên nhóm");
-                                            if sub_resp.clicked() {
-                                                self.info_drawer_open = true;
-                                                self.settings.info_drawer_open = true;
-                                                self.settings.save();
+                                        if !sub_status_lbl.is_empty() {
+                                            let sub_resp = ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(sub_status_lbl)
+                                                        .size(11.6)
+                                                        .color(sub_status_col),
+                                                )
+                                                .truncate()
+                                                .sense(if is_group { egui::Sense::click() } else { egui::Sense::hover() }),
+                                            );
+                                            if is_group {
+                                                let sub_resp = sub_resp
+                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                    .on_hover_text("Xem thông tin và thành viên nhóm");
+                                                if sub_resp.clicked() {
+                                                    self.info_drawer_open = true;
+                                                    self.settings.info_drawer_open = true;
+                                                    self.settings.save();
+                                                }
                                             }
                                         }
                                     },
