@@ -997,6 +997,7 @@ impl SyncV2SessionState {
             }
             SyncControlEventV2::SyncV2Error {
                 sync_id,
+                idx,
                 err,
                 is_last,
                 ..
@@ -1007,8 +1008,28 @@ impl SyncV2SessionState {
                 let code = (*err).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
                 if code == SYNC_V2_FALLBACK_ERR_211 || code == SYNC_V2_FALLBACK_ERR_1034 {
                     self.mark_fallback_v1(Some(SyncFailureReason::ProtocolError(code)));
+                    return true;
+                }
+                self.mobile_idle = false;
+                if let Some(batch_idx) = idx {
+                    self.responsed_batch_ids.insert(*batch_idx);
+                    if *is_last {
+                        self.total_batches = Some(batch_idx.saturating_add(1));
+                    }
+                } else if *is_last {
+                    self.total_batches =
+                        Some(self.responsed_batch_ids.len().min(u32::MAX as usize) as u32);
+                }
+                if self.is_fulfilled() {
+                    if self.imported_messages > 0 || self.responsed_batch_ids.len() > 1 || !*is_last
+                    {
+                        self.step = SyncSessionStep::Fulfilled;
+                        self.batch_timer.clear();
+                        self.broadcast_snapshot();
+                    } else {
+                        self.mark_failed(SyncFailureReason::ProtocolError(code));
+                    }
                 } else if !*is_last {
-                    self.mobile_idle = false;
                     self.step = SyncSessionStep::ReceivingBackup;
                     self.batch_timer.start_at(
                         BatchWaitKind::Batch,
@@ -1017,7 +1038,6 @@ impl SyncV2SessionState {
                     );
                     self.broadcast_snapshot();
                 } else if self.imported_messages > 0 || !self.responsed_batch_ids.is_empty() {
-                    self.mobile_idle = false;
                     self.step = SyncSessionStep::Fulfilled;
                     self.batch_timer.clear();
                     self.broadcast_snapshot();

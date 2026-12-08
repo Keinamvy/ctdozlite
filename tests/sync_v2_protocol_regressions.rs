@@ -967,6 +967,7 @@ fn state_machine_orders_out_of_order_batches_handles_v1_fallback_and_registry_re
         assert!(fb_state.apply_control_event_at(
             &SyncControlEventV2::SyncV2Error {
                 sync_id: format!("sync-fb-{fallback_code}"),
+                idx: None,
                 err: i64::from(fallback_code),
                 message: "fallback".to_string(),
                 is_last: true,

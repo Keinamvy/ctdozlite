@@ -13159,6 +13159,7 @@ pub enum SyncControlEventV2 {
     /// `act == "transfer_error"` or `upload_batch` with `err != 0`.
     SyncV2Error {
         sync_id: String,
+        idx: Option<u32>,
         err: i64,
         message: String,
         is_last: bool,
@@ -13233,6 +13234,7 @@ impl SyncControlEventV2 {
             }),
             Self::SyncV2Error {
                 sync_id,
+                idx: _,
                 err,
                 message,
                 is_last,
@@ -13484,6 +13486,7 @@ pub fn extract_sync_control_events_v2(data_node: &Value) -> Vec<SyncControlEvent
                         .to_string();
                     out.push(SyncControlEventV2::SyncV2Error {
                         sync_id: sid,
+                        idx,
                         err,
                         message,
                         is_last: is_last || batch_type == 2,
@@ -13543,6 +13546,10 @@ pub fn extract_sync_control_events_v2(data_node: &Value) -> Vec<SyncControlEvent
                     .get("batchType")
                     .and_then(parse_sync_json_i64)
                     .unwrap_or(0) as u8;
+                let idx = parsed_data
+                    .get("idx")
+                    .and_then(parse_sync_json_i64)
+                    .and_then(|v| u32::try_from(v).ok());
                 let is_last = parsed_data
                     .get("isLast")
                     .is_some_and(parse_sync_json_bool_flag);
@@ -13554,6 +13561,7 @@ pub fn extract_sync_control_events_v2(data_node: &Value) -> Vec<SyncControlEvent
                     .to_string();
                 out.push(SyncControlEventV2::SyncV2Error {
                     sync_id: sid,
+                    idx,
                     err,
                     message,
                     is_last: is_last || batch_type == 2,

@@ -72,6 +72,7 @@ fn legacy_sync_event_to_v2(
             is_last,
         } => New::SyncV2Error {
             sync_id,
+            idx: None,
             err,
             message,
             is_last,
@@ -506,6 +507,7 @@ pub(super) async fn handle_mobile_sync_controls(
             }
             SyncControlEventV2::SyncV2Error {
                 sync_id,
+                idx: _,
                 err,
                 message,
                 is_last,
