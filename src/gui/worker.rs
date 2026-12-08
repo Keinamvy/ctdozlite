@@ -16,70 +16,6 @@ pub(super) fn session_matches_active(s: &Session) -> bool {
     !uin.is_empty() && uin == crate::account_manager::active_uin()
 }
 
-/// Convert a legacy [`crate::chat::MobileSyncControlEvent`] (from `call::CtrlPollState`)
-/// into the complete typed [`crate::chat::SyncControlEventV2`] enum.
-fn legacy_sync_event_to_v2(
-    ev: crate::chat::MobileSyncControlEvent,
-) -> crate::chat::SyncControlEventV2 {
-    use crate::chat::{MobileSyncControlEvent as Old, SyncControlEventV2 as New};
-    match ev {
-        Old::TransferAfterLogin { temp_key } => New::TransferAfterLogin { temp_key },
-        Old::WaitingConfirmOnPhone { sync_id } => New::WaitingConfirmOnPhone { sync_id },
-        Old::MobileBusyRestoring => New::MobileBusyRestoring { sync_id: None },
-        Old::UserConfirmed => New::UserConfirmed {
-            sync_id: None,
-            bypass: false,
-        },
-        Old::UserRejected => New::UserRejected { sync_id: None },
-        Old::BackupReady {
-            url,
-            file_name,
-            encrypted_key,
-            checksum,
-        } => New::BackupReady {
-            url,
-            file_name,
-            encrypted_key,
-            checksum,
-        },
-        Old::SyncV2Batch {
-            url,
-            sync_id,
-            batch_type,
-            is_last,
-        } => New::SyncV2Batch {
-            url,
-            sync_id,
-            batch_type,
-            idx: None,
-            is_last,
-        },
-        Old::SyncV2EmptyDone { sync_id } => New::SyncV2EmptyDone { sync_id, idx: None },
-        Old::SyncV2MobileIdle { sync_id } => New::SyncV2MobileIdle { sync_id },
-        Old::SyncV1Status {
-            pc_name,
-            public_key,
-            status,
-        } => New::SyncV1Status {
-            pc_name,
-            public_key,
-            status,
-        },
-        Old::SyncV2Error {
-            sync_id,
-            err,
-            message,
-            is_last,
-        } => New::SyncV2Error {
-            sync_id,
-            idx: None,
-            err,
-            message,
-            is_last,
-        },
-    }
-}
-
 /// Download, decrypt, and import a single Sync V2 message batch (`batchType == 1`),
 /// releasing `inflight` before emitting UI updates.
 async fn process_sync_v2_msg_batch(
@@ -2880,11 +2816,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         let s_sync = s_snap.clone();
                                         let gui_tx_sync = gui_tx_ctrl.clone();
                                         let ctx_sync = ctx_ctrl.clone();
-                                        let sync_evs: Vec<crate::chat::SyncControlEventV2> = batch
-                                            .sync
-                                            .into_iter()
-                                            .map(legacy_sync_event_to_v2)
-                                            .collect();
+                                        let sync_evs = batch.sync;
                                         tokio::spawn(async move {
                                             handle_mobile_sync_controls(
                                                 sync_evs,

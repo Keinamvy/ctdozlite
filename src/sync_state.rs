@@ -773,12 +773,20 @@ impl SyncV2SessionState {
         if self.step.is_terminal() {
             return None;
         }
+        let quiet_grace_ms = if self.session_record.is_some()
+            || !self.pending_batches.is_empty()
+            || self.imported_messages > 0
+        {
+            3_000
+        } else {
+            8_000
+        };
         if self.total_batches.is_some()
             && self.step == SyncSessionStep::ReceivingBackup
             && !self.mobile_idle
             && !self.responsed_batch_ids.is_empty()
             && self.last_activity_at.is_some_and(|t| {
-                now.saturating_duration_since(t) >= Duration::from_millis(3_000)
+                now.saturating_duration_since(t) >= Duration::from_millis(quiet_grace_ms)
             })
         {
             self.step = SyncSessionStep::Fulfilled;
@@ -1052,7 +1060,7 @@ impl SyncV2SessionState {
                     } else {
                         self.mark_failed(SyncFailureReason::ProtocolError(code));
                     }
-                } else if !*is_last {
+                } else if !*is_last || idx.is_some() {
                     self.step = SyncSessionStep::ReceivingBackup;
                     self.batch_timer.start_at(
                         BatchWaitKind::Batch,

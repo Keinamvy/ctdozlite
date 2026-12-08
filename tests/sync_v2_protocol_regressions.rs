@@ -1070,3 +1070,73 @@ fn state_machine_orders_out_of_order_batches_handles_v1_fallback_and_registry_re
     assert!(!registry.any_confirmed_in_user_session());
     assert_eq!(rx_switch.borrow().step, SyncSessionStep::Released);
 }
+
+#[test]
+fn sync_v2_early_last_idx_502_keeps_session_open_for_trailing_batches() {
+    let t0 = Instant::now();
+    let mut state = SyncV2SessionState::new(
+        "sync-early-502-last".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x66_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    state.mark_requested_at(t0);
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::UserConfirmed {
+            sync_id: Some("sync-early-502-last".to_string()),
+            bypass: true,
+        },
+        t0 + Duration::from_millis(100),
+    ));
+
+    // Mobile emits per-partition 502 errors including idx=25 (isLast=true) before real batches upload.
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-early-502-last".to_string(),
+            idx: Some(17),
+            err: 502,
+            message: "err".to_string(),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(200),
+    ));
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Error {
+            sync_id: "sync-early-502-last".to_string(),
+            idx: Some(25),
+            err: 502,
+            message: "err".to_string(),
+            is_last: true,
+        },
+        t0 + Duration::from_millis(210),
+    ));
+    assert_eq!(state.step(), &SyncSessionStep::ReceivingBackup);
+
+    // 4 seconds later (before 8s error-only grace), real metadata + message batches arrive.
+    assert_eq!(state.check_timeout_at(t0 + Duration::from_millis(4_210)), None);
+    assert_eq!(state.step(), &SyncSessionStep::ReceivingBackup);
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Batch {
+            url: "https://files-wpa.chat.zalo.me/meta".to_string(),
+            sync_id: "sync-early-502-last".to_string(),
+            batch_type: BATCH_TYPE_METADATA_EMBEDDED,
+            idx: Some(0),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(4_300),
+    ));
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Batch {
+            url: "https://files-wpa.chat.zalo.me/b4".to_string(),
+            sync_id: "sync-early-502-last".to_string(),
+            batch_type: 1,
+            idx: Some(4),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(4_500),
+    ));
+    assert_eq!(state.step(), &SyncSessionStep::ReceivingBackup);
+
+    // 3 seconds of quiet after real data batches completes cleanly as Fulfilled.
+    assert_eq!(state.check_timeout_at(t0 + Duration::from_millis(7_600)), None);
+    assert_eq!(state.step(), &SyncSessionStep::Fulfilled);
+}
