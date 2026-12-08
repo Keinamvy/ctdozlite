@@ -1257,35 +1257,178 @@ pub enum GuiEvent {
     ForgotLockSignedOut,
 }
 
-/// Summary shown when phone sync ends. `phone_error` explains why the phone step
-/// could not start (e.g. Zalo PC missing) while the Cloud/group phases still ran.
-fn phone_sync_completion_message(
-    added: usize,
-    active_threads: usize,
-    cancelled: bool,
-    error: Option<&str>,
-    phone_error: Option<&str>,
-    warnings: &[String],
-) -> String {
-    if let Some(err) = error {
-        return format!("⚠️ Đồng bộ thất bại: {err}");
+/// Maps a typed [`crate::sync_state::SyncFailureReason`] to a concise Vietnamese diagnostic string.
+pub fn sync_failure_reason_label(reason: &crate::sync_state::SyncFailureReason) -> String {
+    use crate::sync_state::SyncFailureReason;
+    match reason {
+        SyncFailureReason::ConnectTimeout => {
+            "Hết thời gian chờ điện thoại kết nối và xác nhận yêu cầu đồng bộ.".to_string()
+        }
+        SyncFailureReason::BatchTimeout => {
+            "Hết thời gian chờ điện thoại gửi gói dữ liệu đồng bộ.".to_string()
+        }
+        SyncFailureReason::WakeupTimeout => {
+            "Hết thời gian chờ điện thoại thức dậy và tiếp tục đồng bộ.".to_string()
+        }
+        SyncFailureReason::SessionRecordTimeout => {
+            "Hết thời gian chờ khóa phiên giải mã từ điện thoại.".to_string()
+        }
+        SyncFailureReason::UserRejected => {
+            "Điện thoại đã từ chối yêu cầu đồng bộ.".to_string()
+        }
+        SyncFailureReason::UserCancelled => {
+            "Người dùng đã hủy yêu cầu đồng bộ.".to_string()
+        }
+        SyncFailureReason::MobileBusy => {
+            "Điện thoại đang bận đồng bộ hoặc khôi phục dữ liệu.".to_string()
+        }
+        SyncFailureReason::MobileLowStorage => {
+            "Điện thoại không đủ dung lượng trống để chuẩn bị dữ liệu đồng bộ.".to_string()
+        }
+        SyncFailureReason::MobileLogout => {
+            "Zalo trên điện thoại đã đăng xuất.".to_string()
+        }
+        SyncFailureReason::SocketClosed => {
+            "Kết nối WebSocket bị ngắt trong quá trình đồng bộ.".to_string()
+        }
+        SyncFailureReason::ProtocolError(code) => {
+            format!("Lỗi giao thức đồng bộ từ máy chủ Zalo (mã {code}).")
+        }
+        SyncFailureReason::CryptoError => {
+            "Lỗi giải mã hoặc xác thực gói dữ liệu đồng bộ.".to_string()
+        }
     }
-    let prefix = if cancelled {
-        "Đã dừng"
-    } else if !warnings.is_empty() {
-        "Đồng bộ chưa đầy đủ"
+}
+
+/// Formats an accurate Vietnamese completion summary for a finished phone sync run.
+pub fn phone_sync_completion_message(
+    report: &crate::history_sync::PhoneSyncReport,
+    cancelled: bool,
+    phone_error: Option<&str>,
+) -> String {
+    use crate::history_sync::PhoneSyncProtocol;
+    use crate::sync_state::SyncFailureReason;
+
+    let discover_note = if report.conversations_discovered > 0 {
+        format!(", phát hiện {} hội thoại", report.conversations_discovered)
     } else {
-        "Đã hoàn tất"
+        String::new()
     };
-    let phone_note = match phone_error {
-        Some(err) => format!("Không đồng bộ được từ điện thoại: {err}"),
-        None => "Lịch sử điện thoại chưa được tải vào ứng dụng.".to_string(),
-    };
-    let warning_note = warnings
+    let warning_note = report
+        .warnings
         .first()
-        .map(|first| format!(" · {} lỗi tải dữ liệu (vd. {first})", warnings.len()))
+        .map(|first| format!(" · {} cảnh báo (vd. {first})", report.warnings.len()))
         .unwrap_or_default();
-    format!("{prefix} yêu cầu: {added} tin mới từ Cloud/Nhóm ({active_threads} hội thoại). {phone_note}{warning_note}")
+
+    if cancelled || matches!(report.failure_reason, Some(SyncFailureReason::UserCancelled)) {
+        if report.phone_added > 0 || report.cloud_added > 0 || report.added > 0 {
+            let mut parts = Vec::new();
+            if report.phone_added > 0 {
+                parts.push(format!("{} tin từ điện thoại", report.phone_added));
+            }
+            if report.cloud_added > 0 {
+                parts.push(format!("{} tin từ Cloud/Nhóm", report.cloud_added));
+            }
+            if parts.is_empty() {
+                parts.push(format!("{} tin mới", report.added));
+            }
+            return format!(
+                "Đã dừng đồng bộ (đã lưu {}; {} hội thoại{discover_note}).{warning_note}",
+                parts.join(" và "),
+                report.active_threads
+            );
+        }
+        return "Đã hủy đồng bộ tin nhắn từ điện thoại.".to_string();
+    }
+
+    if let Some(reason) = report.failure_reason.as_ref() {
+        let reason_text = sync_failure_reason_label(reason);
+        if report.phone_added > 0 || report.cloud_added > 0 || report.added > 0 {
+            let mut parts = Vec::new();
+            if report.phone_added > 0 {
+                parts.push(format!("{} tin từ điện thoại", report.phone_added));
+            }
+            if report.cloud_added > 0 {
+                parts.push(format!("{} tin từ Cloud/Nhóm", report.cloud_added));
+            }
+            if parts.is_empty() {
+                parts.push(format!("{} tin mới", report.added));
+            }
+            return format!(
+                "⚠️ Đồng bộ chưa hoàn tất ({reason_text}) Đã lưu {} ({} hội thoại{discover_note}).{warning_note}",
+                parts.join(" và "),
+                report.active_threads
+            );
+        }
+        return format!("⚠️ Đồng bộ điện thoại không thành công: {reason_text}{warning_note}");
+    }
+
+    match report.protocol {
+        PhoneSyncProtocol::V2 | PhoneSyncProtocol::V1 => {
+            let proto_label = match report.protocol {
+                PhoneSyncProtocol::V2 => "Sync V2",
+                PhoneSyncProtocol::V1 => "Sync V1",
+                PhoneSyncProtocol::CloudOnly => "Cloud/Nhóm",
+            };
+            let prefix = if !report.warnings.is_empty() {
+                "Đồng bộ chưa đầy đủ"
+            } else {
+                "Đã hoàn tất đồng bộ"
+            };
+            if report.phone_added > 0 {
+                if report.cloud_added > 0 {
+                    format!(
+                        "{prefix} ({proto_label}): {} tin mới từ điện thoại và {} tin từ Cloud/Nhóm ({} hội thoại{discover_note}).{warning_note}",
+                        report.phone_added, report.cloud_added, report.active_threads
+                    )
+                } else {
+                    format!(
+                        "{prefix} ({proto_label}): {} tin mới từ điện thoại ({} hội thoại{discover_note}).{warning_note}",
+                        report.phone_added, report.active_threads
+                    )
+                }
+            } else if report.cloud_added > 0 {
+                format!(
+                    "{prefix} ({proto_label}): điện thoại đã xác nhận, không có tin mới (đã cập nhật mới nhất) · {} tin mới từ Cloud/Nhóm ({} hội thoại{discover_note}).{warning_note}",
+                    report.cloud_added, report.active_threads
+                )
+            } else {
+                format!(
+                    "{prefix} ({proto_label}): điện thoại đã xác nhận, không có tin nhắn mới (dữ liệu đã cập nhật mới nhất, {} hội thoại{discover_note}).{warning_note}",
+                    report.active_threads
+                )
+            }
+        }
+        PhoneSyncProtocol::CloudOnly => {
+            let err_detail = report.error.as_deref().or(phone_error);
+            let cloud_count = report.cloud_added.max(report.added);
+            if let Some(err) = err_detail {
+                if cloud_count > 0 {
+                    let prefix = if !report.warnings.is_empty() {
+                        "Đồng bộ chưa đầy đủ"
+                    } else {
+                        "Đã hoàn tất Cloud/Nhóm"
+                    };
+                    format!(
+                        "{prefix}: {cloud_count} tin mới từ Cloud/Nhóm ({} hội thoại{discover_note}). Không đồng bộ được từ điện thoại: {err}{warning_note}",
+                        report.active_threads
+                    )
+                } else {
+                    format!("⚠️ Đồng bộ thất bại: {err}{warning_note}")
+                }
+            } else {
+                let prefix = if !report.warnings.is_empty() {
+                    "Đồng bộ chưa đầy đủ"
+                } else {
+                    "Đã hoàn tất"
+                };
+                format!(
+                    "{prefix} đồng bộ Cloud/Nhóm: {cloud_count} tin mới ({} hội thoại{discover_note}).{warning_note}",
+                    report.active_threads
+                )
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2403,6 +2546,7 @@ pub struct ZaloGuiApp {
     scheduled_items: Vec<crate::scheduler::ScheduledMessage>,
     phone_sync_progress: f32,
     phone_sync_status: String,
+    phone_sync_last_report: Option<crate::history_sync::PhoneSyncReport>,
     /// Hộp "Đã lưu" toàn cục (WaveA2): modal + cache + draft ghi chú/hạn.
     pub(crate) saved_modal_open: bool,
     pub(crate) saved_items: Vec<crate::store::SavedItem>,
@@ -2858,6 +3002,7 @@ impl ZaloGuiApp {
                 .unwrap_or_default(),
             phone_sync_progress: 0.0,
             phone_sync_status: String::new(),
+            phone_sync_last_report: None,
             saved_modal_open: false,
             saved_items: Vec::new(),
             saved_note_drafts: std::collections::HashMap::new(),
@@ -4571,6 +4716,9 @@ impl ZaloGuiApp {
                     // rồi clear cache workspace để acc mới không thấy/đè state cũ.
                     if self.user_uin != uin {
                         self.reset_backup_ui();
+                    self.phone_sync_progress = 0.0;
+                    self.phone_sync_status.clear();
+                    self.phone_sync_last_report = None;
                         set_backup_media_scope(&uin);
                         self.image_viewer = None;
                         self.flush_group_note_pending();
@@ -5166,6 +5314,9 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::SessionExpired(reason) => {
                     self.reset_backup_ui();
+                    self.phone_sync_progress = 0.0;
+                    self.phone_sync_status.clear();
+                    self.phone_sync_last_report = None;
                     let was_logged_in = self.is_logged_in;
                     self.is_logged_in = false;
                     self.map_viewer = None;
@@ -5184,6 +5335,9 @@ impl ZaloGuiApp {
                 GuiEvent::LocalDataWiped => {
                     self.clear_map_cache_and_viewer();
                     self.reset_backup_ui();
+                    self.phone_sync_progress = 0.0;
+                    self.phone_sync_status.clear();
+                    self.phone_sync_last_report = None;
                     set_backup_media_scope(&self.user_uin);
                     self.image_viewer = None;
                     self.threads.clear();
@@ -5238,6 +5392,9 @@ impl ZaloGuiApp {
                     self.flush_group_note_pending();
                     self.clear_map_cache_and_viewer();
                     self.reset_backup_ui();
+                    self.phone_sync_progress = 0.0;
+                    self.phone_sync_status.clear();
+                    self.phone_sync_last_report = None;
                     set_backup_media_scope(&uin);
                     self.image_viewer = None;
                     self.is_logged_in = true;
@@ -6878,20 +7035,20 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::PhoneSyncFinished {
                     threads,
-                    protocol: _,
+                    protocol,
                     added,
-                    phone_added: _,
-                    cloud_added: _,
+                    phone_added,
+                    cloud_added,
                     active_threads,
-                    conversations_discovered: _,
+                    conversations_discovered,
                     cancelled,
-                    failure_reason: _,
+                    failure_reason,
                     error,
                     phone_error,
                     warnings,
                 } => {
                     self.phone_sync_progress = 0.0;
-                    if added > 0 || !threads.is_empty() {
+                    if added > 0 || phone_added > 0 || cloud_added > 0 || !threads.is_empty() {
                         self.history_reached_start.clear();
                         self.hydrated_threads.clear();
                         self.hydrating_threads.clear();
@@ -6934,14 +7091,23 @@ impl ZaloGuiApp {
                         self.settings.save();
                         self.persist_threads_async();
                     }
-                    let msg = phone_sync_completion_message(
+                    let report = crate::history_sync::PhoneSyncReport {
+                        protocol,
                         added,
+                        phone_added,
+                        cloud_added,
                         active_threads,
+                        conversations_discovered,
+                        failure_reason,
+                        error,
+                        warnings,
+                    };
+                    let msg = phone_sync_completion_message(
+                        &report,
                         cancelled,
-                        error.as_deref(),
                         phone_error.as_deref(),
-                        &warnings,
                     );
+                    self.phone_sync_last_report = Some(report);
                     self.phone_sync_status = msg.clone();
                     self.status_msg = msg.clone();
                     self.show_toast(msg);

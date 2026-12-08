@@ -1848,6 +1848,7 @@ impl ZaloGuiApp {
         let mut theme_switched = false;
         let mut trigger_sync = false;
         let mut trigger_phone_sync = false;
+        let mut trigger_resend_phone_sync = false;
         let mut apply_proxy_now = false;
         let mut clear_proxy_now = false;
         let mut spawn_multi_zalo = false;
@@ -2768,6 +2769,12 @@ impl ZaloGuiApp {
                                                     if crate::history_sync::PHONE_SYNC_RUNNING
                                                         .load(std::sync::atomic::Ordering::Relaxed)
                                                     {
+                                                        let live_snapshot = crate::sync_state::SyncSessionRegistry::global()
+                                                            .active_sync_id()
+                                                            .and_then(|sid| {
+                                                                crate::sync_state::SyncSessionRegistry::global()
+                                                                    .snapshot(&sid)
+                                                            });
                                                         let safe_prog = if self.phone_sync_progress.is_finite() {
                                                             self.phone_sync_progress.clamp(0.05, 1.0)
                                                         } else {
@@ -2780,19 +2787,138 @@ impl ZaloGuiApp {
                                                             &format!("Tiến độ đồng bộ: {pct}%"),
                                                             pal,
                                                         );
-                                                        ui.add_space(6.0);
-                                                        ui.label(
-                                                            RichText::new(&self.phone_sync_status)
-                                                                .color(pal.text_primary)
-                                                                .size(12.5),
-                                                        );
-                                                        ui.add_space(6.0);
-                                                        if settings_btn_danger(ui, "Dừng đồng bộ điện thoại", pal).clicked() {
-                                                            crate::history_sync::PHONE_SYNC_CANCEL.store(
-                                                                true,
-                                                                std::sync::atomic::Ordering::Relaxed,
+                                                        if let Some(snap) = live_snapshot.as_ref() {
+                                                            ui.add_space(6.0);
+                                                            let (step_label, step_color) = match &snap.step {
+                                                                crate::sync_state::SyncSessionStep::Idle
+                                                                | crate::sync_state::SyncSessionStep::Requested => (
+                                                                    "Đang gửi yêu cầu đồng bộ tới điện thoại…".to_string(),
+                                                                    pal.primary_hover,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::WaitingConfirm => (
+                                                                    "Đang chờ xác nhận trên điện thoại — mở Zalo và bấm 'Đồng bộ ngay'".to_string(),
+                                                                    pal.warning,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::Preparing => (
+                                                                    "Điện thoại đã xác nhận — đang chuẩn bị dữ liệu đồng bộ…".to_string(),
+                                                                    pal.primary_hover,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::ReceivingBackup => (
+                                                                    "Đang nhận và giải mã gói tin nhắn từ điện thoại…".to_string(),
+                                                                    pal.accent_online,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::Fulfilled => (
+                                                                    "Đã nhận đủ gói dữ liệu từ điện thoại — đang lưu trữ…".to_string(),
+                                                                    pal.accent_online,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::FallbackV1 => (
+                                                                    "Đang chuyển sang đồng bộ dự phòng Sync V1…".to_string(),
+                                                                    pal.warning,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::Cancelled => (
+                                                                    "Đang hủy phiên đồng bộ…".to_string(),
+                                                                    pal.text_secondary,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::Rejected => (
+                                                                    "Điện thoại đã từ chối yêu cầu đồng bộ.".to_string(),
+                                                                    pal.danger_text,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::Failed(reason) => (
+                                                                    sync_failure_reason_label(reason),
+                                                                    pal.danger_text,
+                                                                ),
+                                                                crate::sync_state::SyncSessionStep::Released => (
+                                                                    "Đang hoàn tất phiên đồng bộ…".to_string(),
+                                                                    pal.text_secondary,
+                                                                ),
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(step_label)
+                                                                    .color(step_color)
+                                                                    .size(12.5)
+                                                                    .strong(),
+                                                            );
+                                                            if snap.mobile_idle {
+                                                                ui.add_space(3.0);
+                                                                ui.label(
+                                                                    RichText::new(
+                                                                        "⏸ Điện thoại đang tạm nghỉ — giữ kết nối và tự tiếp tục khi điện thoại hoạt động lại…",
+                                                                    )
+                                                                    .color(pal.warning)
+                                                                    .size(12.0),
+                                                                );
+                                                            } else if matches!(
+                                                                snap.step,
+                                                                crate::sync_state::SyncSessionStep::Preparing
+                                                                    | crate::sync_state::SyncSessionStep::ReceivingBackup
+                                                            ) {
+                                                                ui.add_space(3.0);
+                                                                ui.label(
+                                                                    RichText::new("▶ Điện thoại đang hoạt động")
+                                                                        .color(pal.accent_online)
+                                                                        .size(11.8),
+                                                                );
+                                                            }
+                                                            if snap.received_batches > 0
+                                                                || snap.total_batches.is_some()
+                                                                || snap.imported_messages > 0
+                                                            {
+                                                                let batch_text = match snap.total_batches {
+                                                                    Some(total) if total > 0 => {
+                                                                        format!("Gói dữ liệu: {}/{}", snap.received_batches, total)
+                                                                    }
+                                                                    _ if snap.received_batches > 0 => {
+                                                                        format!("Đã nhận {} gói dữ liệu", snap.received_batches)
+                                                                    }
+                                                                    _ => String::new(),
+                                                                };
+                                                                let msg_text = if snap.imported_messages > 0 {
+                                                                    format!("Đã nhập {} tin nhắn", snap.imported_messages)
+                                                                } else {
+                                                                    String::new()
+                                                                };
+                                                                let detail = match (batch_text.is_empty(), msg_text.is_empty()) {
+                                                                    (false, false) => format!("{batch_text} · {msg_text}"),
+                                                                    (false, true) => batch_text,
+                                                                    (true, false) => msg_text,
+                                                                    (true, true) => String::new(),
+                                                                };
+                                                                if !detail.is_empty() {
+                                                                    ui.add_space(3.0);
+                                                                    ui.label(
+                                                                        RichText::new(detail)
+                                                                            .color(pal.text_secondary)
+                                                                            .size(12.0),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                        if !self.phone_sync_status.is_empty() {
+                                                            ui.add_space(4.0);
+                                                            ui.label(
+                                                                RichText::new(&self.phone_sync_status)
+                                                                    .color(pal.text_primary)
+                                                                    .size(12.2),
                                                             );
                                                         }
+                                                        ui.add_space(8.0);
+                                                        ui.horizontal(|ui| {
+                                                            if settings_btn_secondary(
+                                                                ui,
+                                                                format!("{} Gửi lại yêu cầu", lucide::REFRESH),
+                                                                pal,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                trigger_resend_phone_sync = true;
+                                                            }
+                                                            if settings_btn_danger(ui, "Dừng đồng bộ điện thoại", pal).clicked() {
+                                                                crate::history_sync::PHONE_SYNC_CANCEL.store(
+                                                                    true,
+                                                                    std::sync::atomic::Ordering::Relaxed,
+                                                                );
+                                                            }
+                                                        });
                                                     } else {
                                                         if settings_btn_primary(
                                                             ui,
@@ -2805,9 +2931,28 @@ impl ZaloGuiApp {
                                                         }
                                                         if !self.phone_sync_status.is_empty() {
                                                             ui.add_space(6.0);
+                                                            let status_color = match self.phone_sync_last_report.as_ref() {
+                                                                Some(rep)
+                                                                    if rep.failure_reason.is_some()
+                                                                        || rep.error.is_some() =>
+                                                                {
+                                                                    pal.danger_text
+                                                                }
+                                                                Some(rep) if !rep.warnings.is_empty() => pal.warning,
+                                                                Some(rep)
+                                                                    if matches!(
+                                                                        rep.protocol,
+                                                                        crate::history_sync::PhoneSyncProtocol::V2
+                                                                            | crate::history_sync::PhoneSyncProtocol::V1
+                                                                    ) =>
+                                                                {
+                                                                    pal.accent_online
+                                                                }
+                                                                _ => pal.text_secondary,
+                                                            };
                                                             ui.label(
                                                                 RichText::new(&self.phone_sync_status)
-                                                                    .color(pal.text_secondary)
+                                                                    .color(status_color)
                                                                     .size(12.0),
                                                             );
                                                         }
@@ -5290,6 +5435,7 @@ impl ZaloGuiApp {
         if trigger_phone_sync {
             self.phone_sync_progress = 0.05;
             self.phone_sync_status = "📲 Đang gửi yêu cầu đồng bộ tin nhắn tới điện thoại…".into();
+            self.phone_sync_last_report = None;
             let threads = self.threads.clone();
             if let Some(tx) = WORKER_TX.get() {
                 let _ = tx.send(WorkerCmd::SyncPhoneMessages {
@@ -5298,6 +5444,17 @@ impl ZaloGuiApp {
                 });
             }
             self.show_toast("📲 Đang yêu cầu đồng bộ tin nhắn từ điện thoại…");
+            ctx.request_repaint();
+        }
+        if trigger_resend_phone_sync {
+            self.phone_sync_progress = 0.05;
+            self.phone_sync_status = "📲 Đang gửi lại yêu cầu đồng bộ tin nhắn tới điện thoại…".into();
+            self.phone_sync_last_report = None;
+            let threads = self.threads.clone();
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::ResendPhoneSyncRequest { threads });
+            }
+            self.show_toast("📲 Đang gửi lại yêu cầu đồng bộ tới điện thoại…");
             ctx.request_repaint();
         }
         if apply_proxy_now {
