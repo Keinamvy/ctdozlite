@@ -745,3 +745,81 @@ fn phone_sync_completion_message_and_failure_labels_cover_all_outcomes() {
     assert!(msg_cloud_fail.contains("Đồng bộ thất bại"));
     assert!(msg_cloud_fail.contains("Mất kết nối máy chủ"));
 }
+
+#[test]
+fn publish_v2_session_is_atomic_against_reset_and_cloud_cancel_excludes_prior_counts() {
+    use zalo_rust::account_manager::{account_epoch, set_active_uin};
+    use zalo_rust::history_sync::{
+        add_sync_v2_imported_count, committed_phone_imports_for_run,
+        current_v2_session_generation, has_current_v2_session, publish_v2_session_if_current,
+        reset_for_account_switch,
+    };
+
+    // 1) Synchronized publication rejects stale writes after reset_for_account_switch()
+    //    for both legacy (sync_id = None) and typed (sync_id = Some) paths.
+    set_active_uin("test_acct_a");
+    reset_for_account_switch();
+    let origin_epoch = account_epoch();
+    let origin_gen = current_v2_session_generation();
+
+    // Concurrent reset runs after origin snapshot (simulating interleaving before publish).
+    reset_for_account_switch();
+    assert!(
+        !publish_v2_session_if_current(
+            "test_acct_a",
+            origin_epoch,
+            origin_gen,
+            None,
+            b"stale_legacy_record",
+        ),
+        "legacy publish after reset_for_account_switch must be rejected"
+    );
+    assert!(!has_current_v2_session());
+
+    assert!(
+        !publish_v2_session_if_current(
+            "test_acct_a",
+            origin_epoch,
+            origin_gen,
+            Some("sync-stale"),
+            b"stale_typed_record",
+        ),
+        "typed publish after reset_for_account_switch must be rejected"
+    );
+    assert!(!has_current_v2_session());
+
+    // Account switch also rejects stale publication even if generation wasn't bumped yet.
+    let gen_before_switch = current_v2_session_generation();
+    let epoch_before_switch = account_epoch();
+    set_active_uin("test_acct_b");
+    assert!(
+        !publish_v2_session_if_current(
+            "test_acct_a",
+            epoch_before_switch,
+            gen_before_switch,
+            None,
+            b"wrong_account_record",
+        ),
+        "publish from previous account epoch must be rejected"
+    );
+    assert!(!has_current_v2_session());
+
+    // Valid legacy publish succeeds for current account & generation.
+    let current_epoch = account_epoch();
+    let current_gen = current_v2_session_generation();
+    assert!(publish_v2_session_if_current(
+        "test_acct_b",
+        current_epoch,
+        current_gen,
+        None,
+        b"fresh_record",
+    ));
+    assert!(has_current_v2_session());
+
+    // 2) No-prompt (CloudOnly) cancellation/completion must not leak prior prompted phone count.
+    reset_for_account_switch();
+    let _ = add_sync_v2_imported_count(42);
+    assert_eq!(committed_phone_imports_for_run(true), 42);
+    assert_eq!(committed_phone_imports_for_run(false), 0);
+    reset_for_account_switch();
+}

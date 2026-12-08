@@ -1630,7 +1630,7 @@ where
 
     if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
         let _ = chat::cancel_phone_sync(s, &pub_key).await;
-        let committed = sync_v2_imported_count();
+        let committed = committed_phone_imports_for_run(send_phone_prompt);
         return Ok(PhoneSyncReport {
             protocol,
             added: committed,
@@ -1833,11 +1833,7 @@ where
     chat::deduplicate_threads(threads, None);
     chat::save_threads_cache_for(&uin_str, threads);
     let after_total: usize = threads.iter().map(|t| t.messages.len()).sum();
-    let phone_added = if send_phone_prompt {
-        sync_v2_imported_count()
-    } else {
-        0
-    };
+    let phone_added = committed_phone_imports_for_run(send_phone_prompt);
     let cloud_added = db_added;
     let added = (cloud_added + phone_added).max(after_total.saturating_sub(before_total));
     let active_threads = threads.iter().filter(|t| !t.messages.is_empty()).count();
@@ -2763,6 +2759,7 @@ pub(crate) async fn import_sync_v2_meta_for_session(
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let origin_uin = uin.clone();
     let origin_epoch = crate::account_manager::account_epoch();
+    let origin_reset_gen = current_v2_session_generation();
     let my_name = s
         .login
         .as_ref()
@@ -2812,28 +2809,35 @@ pub(crate) async fn import_sync_v2_meta_for_session(
     })
     .await??;
 
-    let account_still_active = (origin_uin.is_empty()
-        || crate::account_manager::active_uin() == origin_uin)
-        && crate::account_manager::account_epoch() == origin_epoch;
+    let encoded_record = record.encode_proto();
     if let Some(sid) = sync_id {
-        let mut published = false;
-        let _ = SyncSessionRegistry::global().with_session_mut(sid, |st| {
-            if !st.step().already_released() {
-                st.set_session_record(record.clone());
-                if imported > 0 {
-                    st.record_imported_messages(imported);
+        if publish_v2_session_if_current(
+            &origin_uin,
+            origin_epoch,
+            origin_reset_gen,
+            Some(sid),
+            &encoded_record,
+        ) {
+            let _ = SyncSessionRegistry::global().with_session_mut(sid, |st| {
+                if !st.step().already_released() {
+                    st.set_session_record(record.clone());
+                    if imported > 0 {
+                        st.record_imported_messages(imported);
+                    }
                 }
-                published = true;
-            }
-        });
-        if published && account_still_active {
+            });
             if !convs.is_empty() {
                 record_discovered_conversations(sid, convs);
             }
-            store_v2_session(&record.encode_proto());
         }
-    } else if account_still_active {
-        store_v2_session(&record.encode_proto());
+    } else {
+        let _ = publish_v2_session_if_current(
+            &origin_uin,
+            origin_epoch,
+            origin_reset_gen,
+            None,
+            &encoded_record,
+        );
     }
     Ok((meta, imported))
 }
@@ -2857,20 +2861,73 @@ fn current_v2_keypairs() -> Result<(SyncCurveKeyPair, SyncCurveKeyPair)> {
         .ok_or_else(|| anyhow::anyhow!("chưa có khóa Sync V2 — gọi generate_sync_v2_keys trước"))
 }
 
-/// Session record của metadata gần nhất (raw bytes, giữ trong bộ nhớ).
-static CURRENT_V2_SESSION: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+struct CurrentV2SessionSlot {
+    generation: u64,
+    record: Option<Vec<u8>>,
+}
 
-fn store_v2_session(session_record: &[u8]) {
-    if let Ok(mut g) = CURRENT_V2_SESSION.lock() {
-        *g = Some(session_record.to_vec());
+/// Session record của metadata gần nhất (raw bytes, giữ trong bộ nhớ), kèm generation chống race với reset.
+static CURRENT_V2_SESSION: std::sync::Mutex<CurrentV2SessionSlot> =
+    std::sync::Mutex::new(CurrentV2SessionSlot {
+        generation: 0,
+        record: None,
+    });
+
+/// Snapshot the current reset generation of [`CURRENT_V2_SESSION`] before async/blocking work.
+pub fn current_v2_session_generation() -> u64 {
+    CURRENT_V2_SESSION
+        .lock()
+        .map(|g| g.generation)
+        .unwrap_or(0)
+}
+
+/// Returns `true` if a Sync V2 session record is currently published in memory.
+pub fn has_current_v2_session() -> bool {
+    CURRENT_V2_SESSION
+        .lock()
+        .map(|g| g.record.is_some())
+        .unwrap_or(false)
+}
+
+/// Atomically validate reset generation, active account/epoch, and optional typed session
+/// registration while holding [`CURRENT_V2_SESSION`] so `reset_for_account_switch()` cannot
+/// interleave between validation and publication.
+pub fn publish_v2_session_if_current(
+    origin_uin: &str,
+    origin_epoch: u64,
+    origin_reset_gen: u64,
+    sync_id: Option<&str>,
+    session_record: &[u8],
+) -> bool {
+    let Ok(mut slot) = CURRENT_V2_SESSION.lock() else {
+        return false;
+    };
+    if slot.generation != origin_reset_gen {
+        return false;
     }
+    let account_still_active = (origin_uin.is_empty()
+        || crate::account_manager::active_uin() == origin_uin)
+        && crate::account_manager::account_epoch() == origin_epoch;
+    if !account_still_active {
+        return false;
+    }
+    if let Some(sid) = sync_id {
+        let session_active = SyncSessionRegistry::global()
+            .with_session(sid, |st| !st.step().already_released())
+            .unwrap_or(false);
+        if !session_active {
+            return false;
+        }
+    }
+    slot.record = Some(session_record.to_vec());
+    true
 }
 
 fn current_v2_session() -> Result<Vec<u8>> {
     CURRENT_V2_SESSION
         .lock()
         .ok()
-        .and_then(|g| g.clone())
+        .and_then(|g| g.record.clone())
         .ok_or_else(|| anyhow::anyhow!("chưa giải mã metadata — gọi import_sync_v2_meta trước"))
 }
 /// Đăng ký session Sync V2 đã giải mã xong metadata, key theo sync_id của event.
@@ -3186,6 +3243,16 @@ fn merge_sync_v2_noise_map(other: &ZNoiseIdMap) {
 }
 
 /// Xóa toàn bộ state/key đồng bộ điện thoại trong bộ nhớ khi chuyển/đăng xuất tài khoản.
+/// Returns committed Sync V2 phone imports for the current run, or `0` on `CloudOnly`
+/// (`send_phone_prompt == false`) runs so previous prompted-run counts are never reported.
+pub fn committed_phone_imports_for_run(send_phone_prompt: bool) -> usize {
+    if send_phone_prompt {
+        sync_v2_imported_count()
+    } else {
+        0
+    }
+}
+
 pub fn reset_for_account_switch() {
     PHONE_SYNC_CANCEL.store(true, Ordering::SeqCst);
     let _ = crate::socket::clear_pending_sync_ack_waiters();
@@ -3198,7 +3265,8 @@ pub fn reset_for_account_switch() {
         *g = None;
     }
     if let Ok(mut g) = CURRENT_V2_SESSION.lock() {
-        *g = None;
+        g.generation = g.generation.wrapping_add(1);
+        g.record = None;
     }
     if let Ok(mut m) = SYNC_V2_SESSIONS.lock() {
         m.clear();

@@ -197,14 +197,21 @@ pub(super) async fn handle_mobile_sync_controls(
                     ctx.request_repaint();
                 }
             }
-            SyncControlEventV2::MobileBusyRestoring { .. } => {
+            SyncControlEventV2::MobileBusyRestoring { sync_id } => {
+                if let Some(ref sid) = sync_id {
+                    let active = crate::history_sync::active_v2_sync_id();
+                    if active.is_none() || (!sid.is_empty() && active.as_deref() != Some(sid.as_str())) {
+                        continue;
+                    }
+                }
                 let note = if trigger_sync_on_login {
                     "⚠️ Điện thoại đang bận sao lưu/khôi phục phiên trước — hãy mở Zalo trên điện thoại xác nhận hoặc thử lại sau ít phút".to_string()
                 } else {
                     "⏳ Điện thoại đang nén và chuẩn bị dữ liệu tin nhắn…".to_string()
                 };
-                if crate::history_sync::PHONE_SYNC_V1_REQUESTED
-                    .load(std::sync::atomic::Ordering::Acquire)
+                if sync_id.is_none()
+                    && crate::history_sync::PHONE_SYNC_V1_REQUESTED
+                        .load(std::sync::atomic::Ordering::Acquire)
                 {
                     crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
                 }
@@ -215,10 +222,8 @@ pub(super) async fn handle_mobile_sync_controls(
             }
             SyncControlEventV2::UserConfirmed { sync_id, .. } => {
                 if let Some(ref sid) = sync_id {
-                    if !sid.is_empty()
-                        && crate::history_sync::active_v2_sync_id().as_deref()
-                            != Some(sid.as_str())
-                    {
+                    let active = crate::history_sync::active_v2_sync_id();
+                    if active.is_none() || (!sid.is_empty() && active.as_deref() != Some(sid.as_str())) {
                         continue;
                     }
                 }
@@ -236,10 +241,8 @@ pub(super) async fn handle_mobile_sync_controls(
             }
             SyncControlEventV2::UserRejected { sync_id } => {
                 if let Some(ref sid) = sync_id {
-                    if !sid.is_empty()
-                        && crate::history_sync::active_v2_sync_id().as_deref()
-                            != Some(sid.as_str())
-                    {
+                    let active = crate::history_sync::active_v2_sync_id();
+                    if active.is_none() || (!sid.is_empty() && active.as_deref() != Some(sid.as_str())) {
                         continue;
                     }
                 }
@@ -257,10 +260,8 @@ pub(super) async fn handle_mobile_sync_controls(
             }
             SyncControlEventV2::UserCancelled { sync_id } => {
                 if let Some(ref sid) = sync_id {
-                    if !sid.is_empty()
-                        && crate::history_sync::active_v2_sync_id().as_deref()
-                            != Some(sid.as_str())
-                    {
+                    let active = crate::history_sync::active_v2_sync_id();
+                    if active.is_none() || (!sid.is_empty() && active.as_deref() != Some(sid.as_str())) {
                         continue;
                     }
                 }

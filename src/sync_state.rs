@@ -924,7 +924,7 @@ impl SyncV2SessionState {
             }
             SyncControlEventV2::UserConfirmed { sync_id, .. } => {
                 if let Some(id) = sync_id {
-                    if id != &self.sync_id {
+                    if !id.is_empty() && id != &self.sync_id {
                         return false;
                     }
                 }
@@ -971,7 +971,7 @@ impl SyncV2SessionState {
             }
             SyncControlEventV2::UserRejected { sync_id } => {
                 if let Some(id) = sync_id {
-                    if id != &self.sync_id {
+                    if !id.is_empty() && id != &self.sync_id {
                         return false;
                     }
                 }
@@ -985,7 +985,7 @@ impl SyncV2SessionState {
             }
             SyncControlEventV2::UserCancelled { sync_id } => {
                 if let Some(id) = sync_id {
-                    if id != &self.sync_id {
+                    if !id.is_empty() && id != &self.sync_id {
                         return false;
                     }
                 }
@@ -994,7 +994,7 @@ impl SyncV2SessionState {
             }
             SyncControlEventV2::MobileBusyRestoring { sync_id } => {
                 if let Some(id) = sync_id {
-                    if id != &self.sync_id {
+                    if !id.is_empty() && id != &self.sync_id {
                         return false;
                     }
                 }

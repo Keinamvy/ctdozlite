@@ -1277,3 +1277,66 @@ fn sync_v2_error_only_grace_expiry_and_nested_ack_errors() {
         &SyncSessionStep::Failed(SyncFailureReason::CryptoError)
     );
 }
+
+#[test]
+fn v1_user_confirm_rejection_stays_none_while_v2_transfer_status_is_always_some() {
+    use serde_json::json;
+    use zalo_rust::chat::{extract_sync_control_events_v2, SyncControlEventV2};
+
+    let v1_reject_payload = json!({
+        "controls": [{
+            "content": {
+                "act_type": "transfer_msg",
+                "act": "user_confirm",
+                "data": "{\"user_action\":0}"
+            }
+        }]
+    });
+    let v1_events = extract_sync_control_events_v2(&v1_reject_payload);
+    assert_eq!(
+        v1_events,
+        vec![SyncControlEventV2::UserRejected { sync_id: None }],
+        "V1 user_confirm rejection must emit sync_id: None so V1 wait terminates"
+    );
+
+    let v2_reject_without_sid = json!({
+        "controls": [{
+            "content": {
+                "act_type": "transfer_sync2",
+                "act": "transfer_status",
+                "data": "{\"status\":6}"
+            }
+        }]
+    });
+    let v2_events = extract_sync_control_events_v2(&v2_reject_without_sid);
+    assert_eq!(
+        v2_events,
+        vec![SyncControlEventV2::UserRejected {
+            sync_id: Some(String::new())
+        }],
+        "V2 transfer_status rejection must always emit Some(_) even when syncId is omitted"
+    );
+
+    // State machine accepts broadcast Some("") on active V2 session and ignores mismatched IDs.
+    let t0 = Instant::now();
+    let mut state = SyncV2SessionState::new(
+        "sync-active-v2".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x90_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    state.mark_requested_at(t0);
+    assert!(!state.apply_control_event_at(
+        &SyncControlEventV2::UserRejected {
+            sync_id: Some("sync-other".to_string()),
+        },
+        t0 + Duration::from_millis(20),
+    ));
+    assert_eq!(state.step(), &SyncSessionStep::Requested);
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::UserRejected {
+            sync_id: Some(String::new()),
+        },
+        t0 + Duration::from_millis(40),
+    ));
+    assert_eq!(state.step(), &SyncSessionStep::Rejected);
+}

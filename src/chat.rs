@@ -13441,15 +13441,24 @@ pub fn extract_sync_control_events_v2(data_node: &Value) -> Vec<SyncControlEvent
                     .get("user_action")
                     .and_then(parse_sync_json_i64)
                     .unwrap_or(-1);
+                let confirm_sid = if act_type == "transfer_sync2" {
+                    Some(opt_sid.unwrap_or_default())
+                } else {
+                    opt_sid
+                };
                 if ua == 1 || ua == 3 {
                     out.push(SyncControlEventV2::UserConfirmed {
-                        sync_id: opt_sid,
+                        sync_id: confirm_sid,
                         bypass: ua == 3,
                     });
                 } else if ua == 2 {
-                    out.push(SyncControlEventV2::MobileBusyRestoring { sync_id: opt_sid });
+                    out.push(SyncControlEventV2::MobileBusyRestoring {
+                        sync_id: confirm_sid,
+                    });
                 } else if ua == 0 {
-                    out.push(SyncControlEventV2::UserRejected { sync_id: opt_sid });
+                    out.push(SyncControlEventV2::UserRejected {
+                        sync_id: confirm_sid,
+                    });
                 }
             }
             "transfer_status" => {
@@ -13470,24 +13479,24 @@ pub fn extract_sync_control_events_v2(data_node: &Value) -> Vec<SyncControlEvent
                     }
                     Some(Sync2MobileStatus::Confirmed) => {
                         out.push(SyncControlEventV2::UserConfirmed {
-                            sync_id: opt_sid,
+                            sync_id: Some(sid),
                             bypass: false,
                         });
                     }
                     Some(Sync2MobileStatus::BypassConfirmed) => {
                         out.push(SyncControlEventV2::UserConfirmed {
-                            sync_id: opt_sid,
+                            sync_id: Some(sid),
                             bypass: true,
                         });
                     }
                     Some(Sync2MobileStatus::UserReject) => {
-                        out.push(SyncControlEventV2::UserRejected { sync_id: opt_sid });
+                        out.push(SyncControlEventV2::UserRejected { sync_id: Some(sid) });
                     }
                     Some(Sync2MobileStatus::UserCancel) => {
-                        out.push(SyncControlEventV2::UserCancelled { sync_id: opt_sid });
+                        out.push(SyncControlEventV2::UserCancelled { sync_id: Some(sid) });
                     }
                     Some(Sync2MobileStatus::MasterDeviceBusy) => {
-                        out.push(SyncControlEventV2::MobileBusyRestoring { sync_id: opt_sid });
+                        out.push(SyncControlEventV2::MobileBusyRestoring { sync_id: Some(sid) });
                     }
                     Some(Sync2MobileStatus::MasterDeviceLowStorage) => {
                         out.push(SyncControlEventV2::MobileLowStorage { sync_id: sid });
