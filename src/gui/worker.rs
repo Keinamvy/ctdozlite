@@ -7572,12 +7572,45 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             use std::sync::atomic::Ordering;
                             if crate::history_sync::PHONE_SYNC_RUNNING.swap(true, Ordering::SeqCst)
                             {
+                                if send_phone_prompt
+                                    && !crate::history_sync::PHONE_SYNC_IS_MANUAL
+                                        .load(Ordering::SeqCst)
+                                {
+                                    crate::history_sync::PHONE_SYNC_CANCEL
+                                        .store(true, Ordering::SeqCst);
+                                    let _ = gui_tx.send(GuiEvent::PhoneSyncProgress {
+                                        progress: 0.04,
+                                        status: "📲 Đang chuyển sang gửi yêu cầu đồng bộ tới điện thoại…"
+                                            .into(),
+                                    });
+                                    egui_ctx.request_repaint();
+                                    let wtx_opt = WORKER_TX.get().cloned();
+                                    tokio::spawn(async move {
+                                        for _ in 0..30 {
+                                            if !crate::history_sync::PHONE_SYNC_RUNNING
+                                                .load(Ordering::SeqCst)
+                                            {
+                                                break;
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(100)).await;
+                                        }
+                                        if let Some(wtx) = wtx_opt {
+                                            let _ = wtx.send(WorkerCmd::SyncPhoneMessages {
+                                                threads,
+                                                send_phone_prompt: true,
+                                            });
+                                        }
+                                    });
+                                    continue;
+                                }
                                 let _ = gui_tx.send(GuiEvent::StatusUpdate(
-                                    "⚠️ Tiến trình đồng bộ tin nhắn đang chạy ngầm, vui lòng chờ trong giây lát…".into(),
+                                    "⚠️ Tiến trình đồng bộ tin nhắn đang chạy, vui lòng chờ trong giây lát…".into(),
                                 ));
                                 egui_ctx.request_repaint();
                                 continue;
                             }
+                            crate::history_sync::PHONE_SYNC_IS_MANUAL
+                                .store(send_phone_prompt, Ordering::SeqCst);
                             crate::history_sync::PHONE_SYNC_CANCEL.store(false, Ordering::Relaxed);
                             let session_clone = session.clone();
                             let poll_clone = poll_state.clone();
@@ -7646,6 +7679,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     }
                                     ctx_clone.request_repaint();
                                 }
+                                crate::history_sync::PHONE_SYNC_IS_MANUAL
+                                    .store(false, Ordering::SeqCst);
                                 crate::history_sync::PHONE_SYNC_RUNNING
                                     .store(false, Ordering::SeqCst);
                             });

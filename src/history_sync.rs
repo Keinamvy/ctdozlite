@@ -52,6 +52,8 @@ pub static RUNNING: AtomicBool = AtomicBool::new(false);
 pub static PHONE_SYNC_CANCEL: AtomicBool = AtomicBool::new(false);
 /// True while a phone message sync (`sync_phone_messages`) is active (#68).
 pub static PHONE_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
+/// True when the active phone sync was explicitly triggered by the user (`send_phone_prompt = true`).
+pub static PHONE_SYNC_IS_MANUAL: AtomicBool = AtomicBool::new(false);
 pub(crate) static PHONE_SYNC_V1_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 struct PhoneSyncV1Request;
