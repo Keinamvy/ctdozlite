@@ -885,11 +885,27 @@ where
 
         match snap.step {
             SyncSessionStep::Fulfilled => {
-                for _ in 0..40 {
-                    if sync_v2_inflight_count() == 0 {
+                for _ in 0..240 {
+                    if sync_v2_inflight_count() == 0
+                        || PHONE_SYNC_CANCEL.load(Ordering::Relaxed)
+                    {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
+                    dispose_sync_v2_session(sync_id, crate::socket::SYNC_DISPOSE_USER_CANCEL).await;
+                    return V2SessionWaitOutcome::Cancelled;
+                }
+                if let Some(latest) = SyncSessionRegistry::global().snapshot(sync_id) {
+                    if let SyncSessionStep::Failed(reason) = latest.step {
+                        let diag = format_sync_failure_reason(&reason);
+                        dispose_sync_v2_session(sync_id, crate::socket::SYNC_DISPOSE_ERROR).await;
+                        return V2SessionWaitOutcome::Failed {
+                            reason,
+                            diagnostic: diag,
+                        };
+                    }
                 }
                 dispose_sync_v2_session(sync_id, crate::socket::SYNC_DISPOSE_SUCCESS).await;
                 return V2SessionWaitOutcome::Fulfilled;
@@ -1045,19 +1061,17 @@ async fn resolve_discovered_conversations(
         if unresolved_globals.is_empty() {
             break;
         }
-        match chat::decrypt_global_noise_ids(s, &unresolved_globals).await {
-            Ok(decoded) => {
-                for (global, local) in decoded {
-                    noise_map.insert_pair(&local, &global);
-                }
-                unresolved_globals.retain(|g| noise_map.resolve_to_local(g) == g.as_str());
-            }
-            Err(err) => {
-                crate::logger::log_sync(&format!(
-                    "decrypt_global_noise_ids attempt {} failed: {err}",
-                    attempt + 1
-                ));
-            }
+        let (decoded, err) = chat::decrypt_global_noise_ids_partial(s, &unresolved_globals).await;
+        for (global, local) in decoded {
+            noise_map.insert_pair(&local, &global);
+        }
+        unresolved_globals.retain(|g| noise_map.resolve_to_local(g) == g.as_str());
+        if let Some(err) = err {
+            crate::logger::log_sync(&format!(
+                "decrypt_global_noise_ids attempt {} failed (remaining={}): {err}",
+                attempt + 1,
+                unresolved_globals.len()
+            ));
         }
     }
 
@@ -1375,6 +1389,11 @@ where
                                     break 'v2_stages;
                                 }
                                 V2SessionWaitOutcome::FallbackV1 { reason, diagnostic } => {
+                                    if protocol != PhoneSyncProtocol::V2
+                                        && sync_v2_imported_count() == 0
+                                    {
+                                        should_fallback_v1 = true;
+                                    }
                                     failure_reason = reason;
                                     phone_error_summary = Some(diagnostic.clone());
                                     set_last_phone_sync_error(Some(diagnostic.clone()));
@@ -1383,8 +1402,17 @@ where
                                 }
                             }
                         }
-                        V2StartOutcome::InstantFallbackV1 { reason, diagnostic }
-                        | V2StartOutcome::Failed { reason, diagnostic } => {
+                        V2StartOutcome::InstantFallbackV1 { reason, diagnostic } => {
+                            if protocol != PhoneSyncProtocol::V2 && sync_v2_imported_count() == 0 {
+                                should_fallback_v1 = true;
+                            }
+                            failure_reason = Some(reason);
+                            phone_error_summary = Some(diagnostic.clone());
+                            set_last_phone_sync_error(Some(diagnostic.clone()));
+                            warnings.push(diagnostic);
+                            break 'v2_stages;
+                        }
+                        V2StartOutcome::Failed { reason, diagnostic } => {
                             failure_reason = Some(reason);
                             phone_error_summary = Some(diagnostic.clone());
                             set_last_phone_sync_error(Some(diagnostic.clone()));

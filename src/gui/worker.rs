@@ -108,6 +108,14 @@ pub(super) async fn handle_mobile_sync_controls(
         if !session_matches_active(&s) {
             return;
         }
+        let _batch_inflight_pre = matches!(
+            sync_ev,
+            SyncControlEventV2::SyncV2Batch {
+                batch_type: 1 | 2,
+                ..
+            }
+        )
+        .then(crate::history_sync::SyncV2InflightGuard::enter);
         let _ = SyncSessionRegistry::global().apply_control_event(&sync_ev);
 
         match sync_ev {
@@ -295,6 +303,9 @@ pub(super) async fn handle_mobile_sync_controls(
                     ));
                     continue;
                 }
+
+                let _ = SyncSessionRegistry::global()
+                    .with_session_mut(&sync_id, |st| st.mark_batch_consumed(&url));
 
                 if batch_type == 2 {
                     let inflight = crate::history_sync::SyncV2InflightGuard::enter();
@@ -7482,14 +7493,21 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 crate::history_sync::set_active_v2_sync_id(None);
                             }
                             let wtx_opt = WORKER_TX.get().cloned();
+                            let origin_uin = crate::account_manager::active_uin();
                             tokio::spawn(async move {
                                 for _ in 0..20 {
+                                    if crate::account_manager::active_uin() != origin_uin {
+                                        return;
+                                    }
                                     if !crate::history_sync::PHONE_SYNC_RUNNING
                                         .load(Ordering::SeqCst)
                                     {
                                         break;
                                     }
                                     tokio::time::sleep(Duration::from_millis(150)).await;
+                                }
+                                if crate::account_manager::active_uin() != origin_uin {
+                                    return;
                                 }
                                 if let Some(wtx) = wtx_opt {
                                     let _ = wtx.send(WorkerCmd::SyncPhoneMessages {
@@ -7512,7 +7530,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 {
                                     crate::history_sync::PHONE_SYNC_CANCEL
                                         .store(true, Ordering::SeqCst);
+                                    let origin_uin = crate::account_manager::active_uin();
                                     let _ = gui_tx.send(GuiEvent::PhoneSyncProgress {
+                                        uin: origin_uin.clone(),
                                         progress: 0.04,
                                         status: "📲 Đang chuyển sang gửi yêu cầu đồng bộ tới điện thoại…"
                                             .into(),
@@ -7521,12 +7541,18 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let wtx_opt = WORKER_TX.get().cloned();
                                     tokio::spawn(async move {
                                         for _ in 0..30 {
+                                            if crate::account_manager::active_uin() != origin_uin {
+                                                return;
+                                            }
                                             if !crate::history_sync::PHONE_SYNC_RUNNING
                                                 .load(Ordering::SeqCst)
                                             {
                                                 break;
                                             }
                                             tokio::time::sleep(Duration::from_millis(100)).await;
+                                        }
+                                        if crate::account_manager::active_uin() != origin_uin {
+                                            return;
                                         }
                                         if let Some(wtx) = wtx_opt {
                                             let _ = wtx.send(WorkerCmd::SyncPhoneMessages {
@@ -7552,7 +7578,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
+                                let sync_uin = s
+                                    .login
+                                    .as_ref()
+                                    .map(|l| l.uin.clone())
+                                    .unwrap_or_default();
                                 let s_prog = s.clone();
+                                let sync_uin_prog = sync_uin.clone();
                                 let gui_tx_prog = gui_tx_clone.clone();
                                 let ctx_prog = ctx_clone.clone();
                                 let res = crate::history_sync::sync_phone_messages_with_report(
@@ -7563,6 +7595,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     move |progress, status| {
                                         if session_matches_active(&s_prog) {
                                             let _ = gui_tx_prog.send(GuiEvent::PhoneSyncProgress {
+                                                uin: sync_uin_prog.clone(),
                                                 progress,
                                                 status,
                                             });
@@ -7578,6 +7611,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     match res {
                                         Ok(report) => {
                                             let _ = gui_tx_clone.send(GuiEvent::PhoneSyncFinished {
+                                                uin: sync_uin.clone(),
                                                 threads,
                                                 protocol: report.protocol,
                                                 added: report.added,
@@ -7595,6 +7629,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         }
                                         Err(e) => {
                                             let _ = gui_tx_clone.send(GuiEvent::PhoneSyncFinished {
+                                                uin: sync_uin,
                                                 threads,
                                                 protocol:
                                                     crate::history_sync::PhoneSyncProtocol::CloudOnly,

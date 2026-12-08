@@ -477,6 +477,10 @@ pub struct SyncV2SessionState {
     batch_timer: BatchWaitTimer,
     /// Grace window after `isLast == true` before completing when Zalo Mobile skips empty batch indices.
     last_activity_at: Option<Instant>,
+    /// Seen batch URLs for unindexed (`idx == None`) receipts so they never collide with explicit indices.
+    seen_unindexed_urls: HashSet<String>,
+    /// Synthetic descending index allocator for unindexed (`idx == None`) batches.
+    next_unindexed_idx: u32,
     progress_tx: watch::Sender<SyncProgressSnapshot>,
     session_record_tx: watch::Sender<SessionRecordWaitState>,
 }
@@ -520,6 +524,8 @@ impl SyncV2SessionState {
             options,
             batch_timer,
             last_activity_at: None,
+            seen_unindexed_urls: HashSet::new(),
+            next_unindexed_idx: u32::MAX,
             progress_tx,
             session_record_tx,
         }
@@ -644,13 +650,14 @@ impl SyncV2SessionState {
     }
 
     /// Transitions from `Idle` to `Requested` at `now` and arms the initial connect or batch timer.
+    ///
+    /// Preserves any already-armed timer if a control event (such as `UserConfirmed` or a batch)
+    /// advanced the session before the `cmd 590` ACK arrived.
     pub fn mark_requested_at(&mut self, now: Instant) {
-        if self.step.is_terminal() {
+        if !matches!(self.step, SyncSessionStep::Idle) {
             return;
         }
-        if matches!(self.step, SyncSessionStep::Idle) {
-            self.step = SyncSessionStep::Requested;
-        }
+        self.step = SyncSessionStep::Requested;
         if self.options.connect_timeout_ms > 0 {
             self.batch_timer
                 .start_at(BatchWaitKind::Connect, self.options.connect_timeout_ms, now);
@@ -693,11 +700,28 @@ impl SyncV2SessionState {
     }
 
     /// Records a session-record failure and transitions the session to `Failed(reason)`.
+    ///
+    /// Overrides `Fulfilled` when no session record was ever established (for example, a single
+    /// `batchType == 2` notification with `isLast == true` whose metadata decryption failed).
     pub fn fail_session_record(&mut self, reason: SyncFailureReason) {
         let _ = self
             .session_record_tx
             .send(SessionRecordWaitState::Failed(reason.clone()));
+        if self.session_record.is_none() && self.step == SyncSessionStep::Fulfilled {
+            self.step = SyncSessionStep::Failed(reason.clone());
+            self.failure_reason = Some(reason);
+            self.mobile_idle = false;
+            self.batch_timer.clear();
+            self.broadcast_snapshot();
+            return;
+        }
         self.mark_failed(reason);
+    }
+
+    /// Removes a batch from `pending_batches` once the worker has accepted it for import,
+    /// keeping `MAX_PENDING_BATCHES` scoped to unconsumed work.
+    pub fn mark_batch_consumed(&mut self, url: &str) {
+        self.pending_batches.retain(|_, batch| batch.url != url);
     }
 
     /// Increments the imported message counter and broadcasts an updated snapshot.
@@ -900,6 +924,7 @@ impl SyncV2SessionState {
                     return false;
                 }
                 self.mobile_idle = false;
+                self.last_activity_at = Some(now);
                 if self.batch_timer.resume_at(now).is_none() {
                     self.batch_timer.start_at(
                         BatchWaitKind::Batch,
@@ -967,12 +992,22 @@ impl SyncV2SessionState {
                     return false;
                 }
                 self.mobile_idle = false;
-                let batch_idx = idx.unwrap_or_else(|| {
-                    self.responsed_batch_ids.len().min(u32::MAX as usize) as u32
-                });
-                if self.responsed_batch_ids.contains(&batch_idx) {
-                    return true;
-                }
+                let batch_idx = match idx {
+                    Some(explicit) => {
+                        if self.responsed_batch_ids.contains(explicit) {
+                            return true;
+                        }
+                        *explicit
+                    }
+                    None => {
+                        if !self.seen_unindexed_urls.insert(url.clone()) {
+                            return true;
+                        }
+                        let synthetic = self.next_unindexed_idx;
+                        self.next_unindexed_idx = self.next_unindexed_idx.saturating_sub(1);
+                        synthetic
+                    }
+                };
                 if self.pending_batches.len() >= MAX_PENDING_BATCHES {
                     self.mark_failed(SyncFailureReason::ProtocolError(-1));
                     return true;
@@ -990,7 +1025,10 @@ impl SyncV2SessionState {
                     },
                 );
                 if *is_last {
-                    self.total_batches = Some(batch_idx.saturating_add(1));
+                    self.total_batches = Some(match idx {
+                        Some(explicit) => explicit.saturating_add(1),
+                        None => self.responsed_batch_ids.len().min(u32::MAX as usize) as u32,
+                    });
                 }
                 if self.is_fulfilled() {
                     self.step = SyncSessionStep::Fulfilled;
@@ -1059,15 +1097,13 @@ impl SyncV2SessionState {
                     self.total_batches =
                         Some(self.responsed_batch_ids.len().min(u32::MAX as usize) as u32);
                 }
-                if self.is_fulfilled() {
-                    if self.imported_messages > 0 || self.responsed_batch_ids.len() > 1 || !*is_last
-                    {
-                        self.step = SyncSessionStep::Fulfilled;
-                        self.batch_timer.clear();
-                        self.broadcast_snapshot();
-                    } else {
-                        self.mark_failed(SyncFailureReason::ProtocolError(code));
-                    }
+                let has_usable_data = self.imported_messages > 0
+                    || self.session_record.is_some()
+                    || !self.pending_batches.is_empty();
+                if self.is_fulfilled() && has_usable_data {
+                    self.step = SyncSessionStep::Fulfilled;
+                    self.batch_timer.clear();
+                    self.broadcast_snapshot();
                 } else if !*is_last || idx.is_some() {
                     self.step = SyncSessionStep::ReceivingBackup;
                     self.batch_timer.start_at(
@@ -1076,7 +1112,7 @@ impl SyncV2SessionState {
                         now,
                     );
                     self.broadcast_snapshot();
-                } else if self.imported_messages > 0 || !self.responsed_batch_ids.is_empty() {
+                } else if has_usable_data {
                     self.step = SyncSessionStep::Fulfilled;
                     self.batch_timer.clear();
                     self.broadcast_snapshot();

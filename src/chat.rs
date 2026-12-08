@@ -12421,11 +12421,25 @@ pub async fn request_phone_sync_v2_http(
         s.common_params()
     );
     let timeout = std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS);
-    if let Ok(Ok(resp)) = tokio::time::timeout(timeout, s.get_endpoint("file", &get_path)).await {
-        let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
-        if dec.get("error_code").and_then(Value::as_i64) == Some(0) {
-            return Ok(dec);
+    match tokio::time::timeout(timeout, s.get_endpoint("file", &get_path)).await {
+        Ok(Ok(resp)) => {
+            let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+            if matches!(
+                dec.get("error_code").and_then(Value::as_i64),
+                Some(0 | 211 | 1034)
+            ) {
+                return Ok(dec);
+            }
         }
+        Ok(Err(err)) => {
+            if err
+                .downcast_ref::<crate::session::SessionError>()
+                .is_some_and(|se| matches!(se.code, 211 | 1034))
+            {
+                return Err(err);
+            }
+        }
+        Err(_) => {}
     }
     let post_path = format!("/api/transfer-sync-v2/request-sync?{}", s.common_params());
     let resp = tokio::time::timeout(
@@ -12519,27 +12533,33 @@ pub fn parse_decrypt_global_noise_ids_response(
     out
 }
 
-/// Resolve base32 global noised IDs to canonical numeric UIDs via `GET /api/gid/decrypt`
-/// (`cmd 12054`, `"profile"` domain), chunked at 100 IDs per request with a `10_000 ms` timeout.
-pub async fn decrypt_global_noise_ids(
+/// Resolve base32 global noised IDs via `GET /api/gid/decrypt` (`cmd 12054`), retaining
+/// all mappings completed before any chunk failure so callers can apply partial progress
+/// and retry only unresolved IDs.
+pub async fn decrypt_global_noise_ids_partial(
     s: &Session,
     global_uids: &[String],
-) -> Result<std::collections::HashMap<String, String>> {
-    if s.login.is_none() {
-        anyhow::bail!("chưa đăng nhập");
-    }
+) -> (std::collections::HashMap<String, String>, Option<anyhow::Error>) {
     let mut combined = std::collections::HashMap::new();
+    if s.login.is_none() {
+        return (combined, Some(anyhow::anyhow!("chưa đăng nhập")));
+    }
     if global_uids.is_empty() {
-        return Ok(combined);
+        return (combined, None);
     }
     let timeout = std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS);
     for chunk in global_uids.chunks(SYNC_GID_CHUNK_SIZE) {
         let body = build_decrypt_global_noise_ids_body(chunk);
-        let params = s.encoded_params(&body)?;
+        let params = match s.encoded_params(&body) {
+            Ok(p) => p,
+            Err(err) => return (combined, Some(err)),
+        };
         let path = format!("/api/gid/decrypt?{}&params={params}", s.common_params());
-        let resp = tokio::time::timeout(timeout, s.get_endpoint("profile", &path))
-            .await
-            .map_err(|_| anyhow::anyhow!("timeout /api/gid/decrypt"))??;
+        let resp = match tokio::time::timeout(timeout, s.get_endpoint("profile", &path)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => return (combined, Some(err)),
+            Err(_) => return (combined, Some(anyhow::anyhow!("timeout /api/gid/decrypt"))),
+        };
         let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
         if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
             if code != 0 {
@@ -12547,10 +12567,26 @@ pub async fn decrypt_global_noise_ids(
                     .get("error_message")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                anyhow::bail!("/api/gid/decrypt error_code={code}: {msg}");
+                return (
+                    combined,
+                    Some(anyhow::anyhow!("/api/gid/decrypt error_code={code}: {msg}")),
+                );
             }
         }
         combined.extend(parse_decrypt_global_noise_ids_response(&dec));
+    }
+    (combined, None)
+}
+
+/// Resolve base32 global noised IDs to canonical numeric UIDs via `GET /api/gid/decrypt`
+/// (`cmd 12054`, `"profile"` domain), chunked at 100 IDs per request with a `10_000 ms` timeout.
+pub async fn decrypt_global_noise_ids(
+    s: &Session,
+    global_uids: &[String],
+) -> Result<std::collections::HashMap<String, String>> {
+    let (combined, err) = decrypt_global_noise_ids_partial(s, global_uids).await;
+    if let Some(err) = err {
+        return Err(err);
     }
     Ok(combined)
 }

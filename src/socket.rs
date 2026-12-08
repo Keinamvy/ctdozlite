@@ -149,12 +149,15 @@ impl std::fmt::Display for WsSyncAckError {
 impl std::error::Error for WsSyncAckError {}
 
 type SyncAckSender = oneshot::Sender<std::result::Result<WsSyncAck, WsSyncAckError>>;
-type SyncAckWaiterMap = std::collections::HashMap<String, SyncAckSender>;
+type SyncAckWaiterMap = std::collections::HashMap<String, (u64, SyncAckSender)>;
 
 static WS_OUTBOUND_TX: std::sync::Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>> =
     std::sync::Mutex::new(None);
 static WS_ACTIVE_AUTHED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static WS_ACTIVE_CONN_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WS_CONN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static SYNC_REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static SYNC_ACK_WAITERS: std::sync::OnceLock<std::sync::Mutex<SyncAckWaiterMap>> =
     std::sync::OnceLock::new();
@@ -173,9 +176,10 @@ pub fn next_sync_req_id(cmd: u16) -> String {
 pub fn register_sync_ack_waiter(
     req_id: &str,
 ) -> oneshot::Receiver<std::result::Result<WsSyncAck, WsSyncAckError>> {
+    let conn_id = WS_ACTIVE_CONN_ID.load(std::sync::atomic::Ordering::Acquire);
     let (tx, rx) = oneshot::channel();
     if let Ok(mut map) = sync_ack_waiters().lock() {
-        map.insert(req_id.to_string(), tx);
+        map.insert(req_id.to_string(), (conn_id, tx));
     }
     rx
 }
@@ -183,7 +187,27 @@ pub fn register_sync_ack_waiter(
 /// Drain and fail all pending WS sync ACK waiters immediately with [`WsSyncAckError::SocketClosed`].
 pub fn clear_pending_sync_ack_waiters() -> usize {
     let drained: Vec<SyncAckSender> = match sync_ack_waiters().lock() {
-        Ok(mut map) => map.drain().map(|(_, tx)| tx).collect(),
+        Ok(mut map) => map.drain().map(|(_, (_, tx))| tx).collect(),
+        Err(_) => Vec::new(),
+    };
+    let count = drained.len();
+    for tx in drained {
+        let _ = tx.send(Err(WsSyncAckError::SocketClosed));
+    }
+    count
+}
+
+fn clear_pending_sync_ack_waiters_for_conn(conn_id: u64) -> usize {
+    let drained: Vec<SyncAckSender> = match sync_ack_waiters().lock() {
+        Ok(mut map) => {
+            let keys: Vec<String> = map
+                .iter()
+                .filter_map(|(k, (cid, _))| (*cid == conn_id).then_some(k.clone()))
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| map.remove(&k).map(|(_, tx)| tx))
+                .collect()
+        }
         Err(_) => Vec::new(),
     };
     let count = drained.len();
@@ -251,7 +275,7 @@ pub fn complete_sync_ack_from_payload(cmd: u16, payload: &Value) -> bool {
         .to_string();
 
     let waiter = match sync_ack_waiters().lock() {
-        Ok(mut map) => map.remove(&req_id),
+        Ok(mut map) => map.remove(&req_id).map(|(_, tx)| tx),
         Err(_) => None,
     };
     let Some(tx) = waiter else {
@@ -281,12 +305,14 @@ pub fn is_connected() -> bool {
     WS_ACTIVE_AUTHED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-struct ActiveConnGuard(bool);
+struct ActiveConnGuard(Option<u64>);
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        if self.0 {
-            WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Relaxed);
-            clear_pending_sync_ack_waiters();
+        if let Some(conn_id) = self.0 {
+            if WS_ACTIVE_CONN_ID.load(std::sync::atomic::Ordering::Acquire) == conn_id {
+                WS_ACTIVE_AUTHED.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            clear_pending_sync_ack_waiters_for_conn(conn_id);
         }
     }
 }
@@ -895,7 +921,14 @@ async fn run_once(
     // A passive socket keeps its sender private: `_out_tx` stays alive so `out_rx`
     // simply never yields, and the global outbound slot keeps pointing at the active socket.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let _conn_guard = ActiveConnGuard(role == SocketRole::Active);
+    let conn_id = if role == SocketRole::Active {
+        let id = WS_CONN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        WS_ACTIVE_CONN_ID.store(id, std::sync::atomic::Ordering::Release);
+        Some(id)
+    } else {
+        None
+    };
+    let _conn_guard = ActiveConnGuard(conn_id);
     let _out_tx = match role {
         SocketRole::Active => {
             if let Ok(mut g) = WS_OUTBOUND_TX.lock() {

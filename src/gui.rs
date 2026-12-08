@@ -1103,10 +1103,12 @@ pub enum GuiEvent {
         error: Option<String>,
     },
     PhoneSyncProgress {
+        uin: String,
         progress: f32,
         status: String,
     },
     PhoneSyncFinished {
+        uin: String,
         threads: Vec<Thread>,
         protocol: crate::history_sync::PhoneSyncProtocol,
         added: usize,
@@ -7028,12 +7030,20 @@ impl ZaloGuiApp {
                         self.show_toast(format!("Không thể chuyển mục hội thoại: {err}"));
                     }
                 }
-                GuiEvent::PhoneSyncProgress { progress, status } => {
+                GuiEvent::PhoneSyncProgress {
+                    uin,
+                    progress,
+                    status,
+                } => {
+                    if !uin.is_empty() && self.user_uin != uin {
+                        continue;
+                    }
                     self.phone_sync_progress = progress;
                     self.phone_sync_status = status.clone();
                     self.status_msg = status;
                 }
                 GuiEvent::PhoneSyncFinished {
+                    uin,
                     threads,
                     protocol,
                     added,
@@ -7047,6 +7057,9 @@ impl ZaloGuiApp {
                     phone_error,
                     warnings,
                 } => {
+                    if !uin.is_empty() && self.user_uin != uin {
+                        continue;
+                    }
                     self.phone_sync_progress = 0.0;
                     if added > 0 || phone_added > 0 || cloud_added > 0 || !threads.is_empty() {
                         self.history_reached_start.clear();

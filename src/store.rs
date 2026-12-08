@@ -1672,7 +1672,7 @@ impl MessageStore {
                     ],
                 )?;
             } else if is_incoming_undo {
-                let _ = conn.execute(
+                conn.execute(
                     "UPDATE messages
                      SET text = '[Tin nhắn đã thu hồi]', msg_type = 'chat.undo', raw_json = '{}'
                      WHERE msg_id = ?1
@@ -1680,10 +1680,10 @@ impl MessageStore {
                        AND is_outgoing = 1
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
                     params![msg.msg_id, msg.thread_id],
-                );
+                )?;
                 // Anti-recall: never overwrite saved original text, raw_json, or msg_type
                 // with a `[Tin nhắn đã thu hồi]` / `chat.undo` payload; mark existing content.
-                let _ = conn.execute(
+                conn.execute(
                     "UPDATE messages
                      SET text = '[Đã thu hồi] ' || text
                      WHERE msg_id = ?1
@@ -1694,9 +1694,9 @@ impl MessageStore {
                        AND TRIM(text) NOT LIKE '[Đã thu hồi]%'
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
                     params![msg.msg_id, msg.thread_id],
-                );
+                )?;
             } else if !msg.raw_json.is_empty() {
-                let _ = conn.execute(
+                conn.execute(
                     "UPDATE messages
                      SET raw_json = CASE
                              WHEN json_valid(raw_json) AND json_valid(?1) THEN
@@ -1732,9 +1732,9 @@ impl MessageStore {
                      WHERE msg_id = ?3 AND thread_id = ?5
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
                     params![msg.raw_json, msg.msg_type, msg.msg_id, msg.text, msg.thread_id],
-                );
+                )?;
             } else if trimmed.starts_with("[Đã thu hồi]") {
-                let _ = conn.execute(
+                conn.execute(
                     "UPDATE messages
                      SET text = CASE
                          WHEN LENGTH(TRIM(?2)) > 14 THEN ?2
@@ -1745,7 +1745,7 @@ impl MessageStore {
                      WHERE msg_id = ?1 AND thread_id = ?3
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
                     params![msg.msg_id, msg.text, msg.thread_id],
-                );
+                )?;
             }
         }
         Ok(rows > 0)
