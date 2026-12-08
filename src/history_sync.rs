@@ -1107,83 +1107,256 @@ where
     })
 }
 
-/// Download, decrypt, decompress and ingest a mobile backup container (.db.crypt)
-/// into `accounts/<uin>_history.db` and hydrate `accounts/<uin>_threads.json`.
-pub async fn import_mobile_backup_container(
-    s: &Session,
-    url: &str,
-    encrypted_key: &str,
-) -> Result<usize> {
-    use aes::cipher::{BlockDecryptMut, KeyIvInit};
-    use base64::Engine;
-    use rsa::Pkcs1v15Encrypt;
-    use rusqlite::Connection;
-    use serde_json::json;
-    use std::collections::{HashMap, HashSet};
-    use std::io::Cursor;
-    use crate::store::StoredMessage;
+/// Maximum compressed size accepted for a V1 mobile backup download (`256 MiB`).
+pub const MAX_V1_BACKUP_COMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum decompressed size accepted for a V1 mobile backup XZ stream or TOC entry (`64 MiB`).
+pub const MAX_V1_BACKUP_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of TOC entries accepted in a V1 mobile backup container.
+pub const MAX_V1_BACKUP_FILES: usize = 100_000;
+/// Download timeout for V1 mobile backup containers (`60_000 ms`).
+const V1_BACKUP_DOWNLOAD_TIMEOUT: Duration = Duration::from_millis(60_000);
 
-    if url.is_empty() {
-        anyhow::bail!("empty backup url");
-    }
+/// Writer wrapper that enforces a hard byte cap to prevent decompression bombs.
+pub struct LimitedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
 
-    let (priv_key, pub_key_b64) = get_sync_keys()
-        .ok_or_else(|| anyhow::anyhow!("Không tìm thấy khoá RSA phiên đồng bộ hiện tại"))?;
-
-    let raw_key = if !encrypted_key.is_empty() {
-        let enc_bytes = base64::engine::general_purpose::STANDARD.decode(encrypted_key)?;
-        priv_key.decrypt(Pkcs1v15Encrypt, &enc_bytes)?
-    } else {
-        anyhow::bail!("encrypted_key is empty");
-    };
-
-    let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
-    let sek = s.zpw_sek.clone().unwrap_or_default();
-    let cookie_hdr = format!("zpw_sek={sek}; zpw_uin={uin}");
-
-    let resp = s
-        .http
-        .get(url)
-        .header("Cookie", cookie_hdr)
-        .header("User-Agent", "ZaloPC-win32-26.11.12")
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        anyhow::bail!("failed to download backup: HTTP {}", resp.status());
-    }
-
-    let crypt_data = resp.bytes().await?;
-    if crypt_data.len() < 48 {
-        anyhow::bail!("backup file too small: {} bytes", crypt_data.len());
-    }
-
-    let hex_key: String = raw_key.iter().map(|b| format!("{:02X}", b)).collect();
-    let key_32 = &hex_key.as_bytes()[..32];
-    type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
-
-    let chunk_size = 65536;
-    let iv_zero = [0u8; 16];
-    let mut decrypted = Vec::with_capacity(crypt_data.len());
-
-    for chunk in crypt_data.chunks(chunk_size) {
-        let rem = chunk.len() % 16;
-        let aligned_len = chunk.len() - rem;
-        let mut buf = chunk[..aligned_len].to_vec();
-
-        let dec = Aes256CbcDec::new(key_32.into(), &iv_zero.into());
-        dec.decrypt_padded_mut::<cipher::block_padding::NoPadding>(&mut buf)
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-
-        decrypted.extend_from_slice(&buf);
-        if rem > 0 {
-            decrypted.extend_from_slice(&chunk[aligned_len..]);
+impl LimitedWriter {
+    /// Create a bounded writer that rejects writes exceeding `limit` bytes.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
         }
     }
 
+    /// Consume the writer and return the accumulated bytes.
+    pub fn into_inner(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl std::io::Write for LimitedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "decompressed V1 backup exceeds maximum size ({} bytes)",
+                    self.limit
+                ),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// RAII guard that removes a temporary directory and all decrypted files inside it on drop.
+pub struct TempDirGuard {
+    path: std::path::PathBuf,
+}
+
+impl TempDirGuard {
+    /// Create a new unique temporary directory under `std::env::temp_dir()`.
+    pub fn create(prefix: &str) -> Result<Self> {
+        let path = std::env::temp_dir().join(format!(
+            "{prefix}_{}",
+            crate::param_cipher::random_hex(8)
+        ));
+        std::fs::create_dir_all(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(Self { path })
+    }
+
+    /// Wrap an existing directory path so it is deleted when this guard drops.
+    pub fn from_path(path: std::path::PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// Return the path of the guarded temporary directory.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Decoded V1 `ZDB4.0` container table-of-contents and decompressed concatenated payload.
+pub struct ParsedV1Backup {
+    pub toc: Vec<(String, usize)>,
+    pub fids: Vec<i64>,
+    pub gids: Vec<i64>,
+    pub payload: Vec<u8>,
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+/// Verify a downloaded V1 mobile backup payload against an optional hex checksum.
+///
+/// Supports 32-char MD5 hex and 64-char SHA-256 hex (case-insensitive) using constant-time
+/// comparison via [`subtle::ConstantTimeEq`]. Empty or absent checksums are skipped.
+pub fn verify_v1_backup_checksum(data: &[u8], expected_checksum: Option<&str>) -> Result<()> {
+    use subtle::ConstantTimeEq;
+
+    let Some(raw) = expected_checksum.map(str::trim).filter(|c| !c.is_empty()) else {
+        return Ok(());
+    };
+    let expected_bytes = decode_hex_bytes(raw)
+        .ok_or_else(|| anyhow::anyhow!("invalid V1 backup checksum format"))?;
+    match expected_bytes.len() {
+        16 => {
+            use md5::Digest;
+            let actual = md5::Md5::digest(data);
+            if !bool::from(actual.as_slice().ct_eq(&expected_bytes)) {
+                anyhow::bail!("V1 backup MD5 checksum mismatch");
+            }
+            Ok(())
+        }
+        32 => {
+            use sha2::Digest;
+            let actual = sha2::Sha256::digest(data);
+            if !bool::from(actual.as_slice().ct_eq(&expected_bytes)) {
+                anyhow::bail!("V1 backup SHA-256 checksum mismatch");
+            }
+            Ok(())
+        }
+        _ => anyhow::bail!(
+            "unsupported V1 backup checksum length: {} hex chars",
+            raw.len()
+        ),
+    }
+}
+
+/// Validate a V1 container TOC entry path and return its sanitized file name.
+///
+/// Rejects NUL bytes, backslashes, absolute paths, drive prefixes, and `..` traversal components.
+pub fn validate_v1_toc_path(raw_name: &str) -> Result<String> {
+    if raw_name.is_empty() {
+        return Ok(String::new());
+    }
+    if raw_name.contains('\0') {
+        anyhow::bail!("V1 backup TOC path contains NUL byte");
+    }
+    if raw_name.contains('\\') {
+        anyhow::bail!("V1 backup TOC path contains backslash");
+    }
+    if raw_name.starts_with('/') {
+        anyhow::bail!("V1 backup TOC path must not be absolute");
+    }
+    let path = std::path::Path::new(raw_name);
+    if path.is_absolute() {
+        anyhow::bail!("V1 backup TOC path must not be absolute");
+    }
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                anyhow::bail!("V1 backup TOC path contains forbidden traversal component");
+            }
+            std::path::Component::CurDir | std::path::Component::Normal(_) => {}
+        }
+    }
+    let safe_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("V1 backup TOC path has no valid file name"))?;
+    if safe_name == "." || safe_name == ".." {
+        anyhow::bail!("V1 backup TOC path resolves to invalid file name");
+    }
+    Ok(safe_name.to_owned())
+}
+
+/// Decompress an XZ-compressed V1 backup payload slice into a bounded buffer.
+pub fn decompress_v1_xz_with_limit(xz_slice: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    let end_pos = xz_slice
+        .windows(2)
+        .rposition(|w| w == b"YZ")
+        .ok_or_else(|| anyhow::anyhow!("XZ footer not found"))?
+        + 2;
+    let mut cursor = std::io::Cursor::new(&xz_slice[..end_pos]);
+    let mut writer = LimitedWriter::new(max_bytes);
+    lzma_rs::xz_decompress(&mut cursor, &mut writer)?;
+    Ok(writer.into_inner())
+}
+
+/// Decrypt a V1 `ZDB4.0` mobile backup container, validate its TOC, and decompress its XZ payload
+/// under strict size and entry count limits.
+pub fn decrypt_and_parse_v1_backup(
+    crypt_data: &[u8],
+    raw_key: &[u8],
+    max_decompressed_bytes: usize,
+) -> Result<ParsedV1Backup> {
+    use aes::cipher::{BlockDecryptMut, KeyIvInit};
+    use zeroize::Zeroize;
+
+    if crypt_data.len() < 48 {
+        anyhow::bail!("backup file too small: {} bytes", crypt_data.len());
+    }
+    if raw_key.len() < 16 {
+        anyhow::bail!("decrypted V1 backup key too short: {} bytes", raw_key.len());
+    }
+
+    let mut hex_key: String = raw_key.iter().map(|b| format!("{b:02X}")).collect();
+    let mut key_32 = [0u8; 32];
+    key_32.copy_from_slice(&hex_key.as_bytes()[..32]);
+    hex_key.zeroize();
+
+    type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
+
+    let chunk_size = 65_536;
+    let iv_zero = [0u8; 16];
+    let mut decrypted = Vec::with_capacity(crypt_data.len());
+
+    let dec_res = (|| -> Result<()> {
+        for chunk in crypt_data.chunks(chunk_size) {
+            let rem = chunk.len() % 16;
+            let aligned_len = chunk.len() - rem;
+            let mut buf = chunk[..aligned_len].to_vec();
+
+            let dec = Aes256CbcDec::new((&key_32).into(), &iv_zero.into());
+            dec.decrypt_padded_mut::<cipher::block_padding::NoPadding>(&mut buf)
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+            decrypted.extend_from_slice(&buf);
+            if rem > 0 {
+                decrypted.extend_from_slice(&chunk[aligned_len..]);
+            }
+        }
+        Ok(())
+    })();
+    key_32.zeroize();
+    dec_res?;
+
     let magic = decrypted.get(..7).unwrap_or_default();
     if magic != b"ZDB4.0\0" {
-        anyhow::bail!("invalid backup container magic: {:?}", magic);
+        anyhow::bail!("invalid backup container magic: {magic:?}");
     }
 
     let mut offset = 14;
@@ -1192,8 +1365,11 @@ pub async fn import_mobile_backup_container(
     }
     let n_files = u32::from_be_bytes(decrypted[offset..offset + 4].try_into()?) as usize;
     offset += 4;
+    if n_files > MAX_V1_BACKUP_FILES {
+        anyhow::bail!("V1 backup container file count exceeds limit: {n_files}");
+    }
 
-    let mut toc = Vec::new();
+    let mut toc = Vec::with_capacity(n_files.min(1024));
     let mut fids = Vec::new();
     let mut gids = Vec::new();
 
@@ -1203,29 +1379,34 @@ pub async fn import_mobile_backup_container(
         }
         let name_len = u32::from_be_bytes(decrypted[offset..offset + 4].try_into()?) as usize;
         offset += 4;
-        if offset + name_len > decrypted.len() {
+        let Some(name_end) = offset.checked_add(name_len) else {
+            anyhow::bail!("V1 backup TOC name length overflow");
+        };
+        if name_end > decrypted.len() {
             break;
         }
-        let raw_name = String::from_utf8_lossy(&decrypted[offset..offset + name_len]).to_string();
-        offset += name_len;
+        let raw_name = String::from_utf8_lossy(&decrypted[offset..name_end]).to_string();
+        offset = name_end;
         if offset + 4 > decrypted.len() {
             break;
         }
         let size = u32::from_be_bytes(decrypted[offset..offset + 4].try_into()?) as usize;
         offset += 4;
 
-        let safe_name = std::path::Path::new(&raw_name)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
+        if size > max_decompressed_bytes {
+            anyhow::bail!(
+                "V1 backup TOC entry size exceeds limit ({size} > {max_decompressed_bytes})"
+            );
+        }
+
+        let safe_name = validate_v1_toc_path(&raw_name)?;
         if safe_name.is_empty() {
             toc.push((String::new(), size));
             continue;
         }
         let stem = safe_name.trim_end_matches(".db");
-        if stem.starts_with("group_") {
-            if let Ok(gid) = stem[6..].parse::<i64>() {
+        if let Some(rest) = stem.strip_prefix("group_") {
+            if let Ok(gid) = rest.parse::<i64>() {
                 gids.push(gid);
             }
         } else if let Ok(fid) = stem.parse::<i64>() {
@@ -1239,63 +1420,161 @@ pub async fn import_mobile_backup_container(
     if toc_end >= decrypted.len() {
         anyhow::bail!("corrupted container: toc extends beyond payload");
     }
-    let xz_slice = &decrypted[toc_end..];
-    let end_pos = xz_slice
-        .windows(2)
-        .rposition(|w| w == b"YZ")
-        .ok_or_else(|| anyhow::anyhow!("XZ footer not found"))?
-        + 2;
+    let payload = decompress_v1_xz_with_limit(&decrypted[toc_end..], max_decompressed_bytes)?;
 
-    let mut cursor = Cursor::new(&xz_slice[..end_pos]);
-    let mut payload = Vec::new();
-    lzma_rs::xz_decompress(&mut cursor, &mut payload)?;
+    Ok(ParsedV1Backup {
+        toc,
+        fids,
+        gids,
+        payload,
+    })
+}
 
-    let temp_dir = std::env::temp_dir().join(format!(
-        "ctdozlite_sync_{}",
-        crate::param_cipher::random_hex(8)
-    ));
-    let _ = std::fs::create_dir_all(&temp_dir);
+/// Download, decrypt, decompress and ingest a mobile backup container (`.db.crypt`)
+/// into `accounts/<uin>_history.db` and hydrate `accounts/<uin>_threads.json`.
+pub async fn import_mobile_backup_container(
+    s: &Session,
+    url: &str,
+    encrypted_key: &str,
+) -> Result<usize> {
+    import_mobile_backup_container_with_checksum(s, url, encrypted_key, None).await
+}
 
-    let mut curr_offset = 0;
-    let mut extracted_files: Vec<(String, std::path::PathBuf, Option<i64>, bool)> = Vec::new();
-    let mut seen_fids: HashSet<i64> = fids.iter().copied().collect();
-    let mut all_fids: Vec<i64> = fids.clone();
+/// Download, verify checksum, decrypt, decompress, and ingest a V1 mobile backup container
+/// (`.db.crypt`) into `accounts/<uin>_history.db` and hydrate `accounts/<uin>_threads.json`.
+pub async fn import_mobile_backup_container_with_checksum(
+    s: &Session,
+    url: &str,
+    encrypted_key: &str,
+    checksum: Option<&str>,
+) -> Result<usize> {
+    use base64::Engine;
+    use rsa::Pkcs1v15Encrypt;
+    use rusqlite::Connection;
+    use serde_json::json;
+    use std::collections::{HashMap, HashSet};
+    use zeroize::Zeroize;
 
-    for (name, size) in &toc {
-        if curr_offset + size > payload.len() {
-            break;
+    if url.trim().is_empty() {
+        anyhow::bail!("empty backup url");
+    }
+    if encrypted_key.trim().is_empty() {
+        anyhow::bail!("encrypted_key is empty");
+    }
+
+    let (priv_key, pub_key_b64) = get_sync_keys()
+        .ok_or_else(|| anyhow::anyhow!("Không tìm thấy khoá RSA phiên đồng bộ hiện tại"))?;
+
+    let req = s.build_trusted_download_request(url, V1_BACKUP_DOWNLOAD_TIMEOUT)?;
+
+    let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+    let sek = s.zpw_sek.clone().unwrap_or_default();
+    let cookie_hdr = format!("zpw_sek={sek}; zpw_uin={uin}");
+
+    let mut resp = req
+        .header("Cookie", cookie_hdr)
+        .header("User-Agent", "ZaloPC-win32-26.11.12")
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        anyhow::bail!("failed to download backup: HTTP {}", resp.status());
+    }
+
+    if let Some(content_len) = resp.content_length() {
+        if content_len > MAX_V1_BACKUP_COMPRESSED_BYTES as u64 {
+            anyhow::bail!(
+                "backup download exceeds maximum compressed size ({MAX_V1_BACKUP_COMPRESSED_BYTES} bytes)"
+            );
         }
-        let db_bytes = &payload[curr_offset..curr_offset + size];
-        curr_offset += size;
-        if name.is_empty() {
-            continue;
+    }
+
+    let mut crypt_data = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if crypt_data.len().saturating_add(chunk.len()) > MAX_V1_BACKUP_COMPRESSED_BYTES {
+            anyhow::bail!(
+                "backup download exceeds maximum compressed size ({MAX_V1_BACKUP_COMPRESSED_BYTES} bytes)"
+            );
         }
-        let stem = name.trim_end_matches(".db");
-        let is_group_db = stem.starts_with("group_");
-        let file_fid = if is_group_db {
-            None
-        } else {
-            stem.parse::<i64>().ok()
-        };
-        let temp_db_path = temp_dir.join(name);
-        if std::fs::write(&temp_db_path, db_bytes).is_err() {
-            continue;
-        }
-        if let Ok(conn) = Connection::open(&temp_db_path) {
-            if let Ok(mut stmt) =
-                conn.prepare("SELECT DISTINCT SenderId FROM ChatContent WHERE SenderId > 0")
-            {
-                if let Ok(rows) = stmt.query_map([], |row| row.get::<_, i64>(0)) {
-                    for sid in rows.flatten() {
-                        if sid > 0 && seen_fids.insert(sid) {
-                            all_fids.push(sid);
+        crypt_data.extend_from_slice(&chunk);
+    }
+    if crypt_data.len() < 48 {
+        anyhow::bail!("backup file too small: {} bytes", crypt_data.len());
+    }
+
+    let encrypted_key_owned = encrypted_key.to_owned();
+    let checksum_owned = checksum.map(str::to_owned);
+
+    let (temp_dir_guard, extracted_files, fids, gids, all_fids) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            verify_v1_backup_checksum(&crypt_data, checksum_owned.as_deref())?;
+
+            let enc_bytes =
+                base64::engine::general_purpose::STANDARD.decode(&encrypted_key_owned)?;
+            let mut raw_key = priv_key.decrypt(Pkcs1v15Encrypt, &enc_bytes)?;
+            let parsed_res = decrypt_and_parse_v1_backup(
+                &crypt_data,
+                &raw_key,
+                MAX_V1_BACKUP_DECOMPRESSED_BYTES,
+            );
+            raw_key.zeroize();
+            let parsed = parsed_res?;
+
+            let temp_dir_guard = TempDirGuard::create("ctdozlite_sync")?;
+            let mut curr_offset: usize = 0;
+            let mut extracted_files: Vec<(String, std::path::PathBuf, Option<i64>, bool)> =
+                Vec::new();
+            let mut seen_fids: HashSet<i64> = parsed.fids.iter().copied().collect();
+            let mut all_fids: Vec<i64> = parsed.fids.clone();
+
+            for (name, size) in &parsed.toc {
+                let Some(next_offset) = curr_offset.checked_add(*size) else {
+                    anyhow::bail!("V1 backup TOC entry offset overflow");
+                };
+                if next_offset > parsed.payload.len() {
+                    break;
+                }
+                let db_bytes = &parsed.payload[curr_offset..next_offset];
+                curr_offset = next_offset;
+                if name.is_empty() {
+                    continue;
+                }
+                let stem = name.trim_end_matches(".db");
+                let is_group_db = stem.starts_with("group_");
+                let file_fid = if is_group_db {
+                    None
+                } else {
+                    stem.parse::<i64>().ok()
+                };
+                let temp_db_path = temp_dir_guard.path().join(name);
+                if std::fs::write(&temp_db_path, db_bytes).is_err() {
+                    continue;
+                }
+                if let Ok(conn) = Connection::open(&temp_db_path) {
+                    if let Ok(mut stmt) =
+                        conn.prepare("SELECT DISTINCT SenderId FROM ChatContent WHERE SenderId > 0")
+                    {
+                        if let Ok(rows) = stmt.query_map([], |row| row.get::<_, i64>(0)) {
+                            for sid in rows.flatten() {
+                                if sid > 0 && seen_fids.insert(sid) {
+                                    all_fids.push(sid);
+                                }
+                            }
                         }
                     }
                 }
+                extracted_files.push((name.clone(), temp_db_path, file_fid, is_group_db));
             }
-        }
-        extracted_files.push((name.clone(), temp_db_path, file_fid, is_group_db));
-    }
+
+            Ok((
+                temp_dir_guard,
+                extracted_files,
+                parsed.fids,
+                parsed.gids,
+                all_fids,
+            ))
+        })
+        .await??;
 
     let mut fid_to_uid: HashMap<i64, String> = HashMap::new();
     let mut id_map: HashMap<String, String> = HashMap::new();
@@ -1318,8 +1597,10 @@ pub async fn import_mobile_backup_container(
             "gids": g_slice
         });
         let enc_params = s.encoded_params(&noise_body)?;
-        let znoise_url = format!("https://zwid.api.zalo.me/api/znoise?{}", s.common_params());
-        let resp = s.post_form(&znoise_url, format!("params={enc_params}")).await?;
+        let znoise_path = format!("/api/znoise?{}", s.common_params());
+        let resp = s
+            .post_endpoint_form("zwid", &znoise_path, format!("params={enc_params}"))
+            .await?;
         let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
         if let Some(data) = dec.get("data") {
             if let Some(arr) = data.get("fids").and_then(|v| v.as_array()) {
@@ -1348,136 +1629,146 @@ pub async fn import_mobile_backup_container(
         }
     }
 
-    let db_path = crate::store::db_path_for_account(&uin);
-    let mut store = crate::store::MessageStore::open(&db_path)?;
-
     let my_uid = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
-    let my_name = s.login.as_ref().map(|l| l.display_name.clone()).unwrap_or_else(|| "Tôi".into());
-    let mut cached_threads = crate::chat::load_threads_cache_for(&uin);
-    let mut total_imported = 0;
+    let my_name = s
+        .login
+        .as_ref()
+        .map(|l| l.display_name.clone())
+        .unwrap_or_else(|| "Tôi".into());
 
-    for (name, temp_db_path, file_fid, is_group_db) in extracted_files {
-        let Some(thread_id) = id_map.get(&name).cloned() else {
-            continue;
-        };
+    let total_imported = tokio::task::spawn_blocking(move || -> Result<usize> {
+        let _temp_guard = temp_dir_guard;
+        let db_path = crate::store::db_path_for_account(&uin);
+        let mut store = crate::store::MessageStore::open(&db_path)?;
+        let mut cached_threads = crate::chat::load_threads_cache_for(&uin);
+        let mut pending_messages: Vec<crate::store::StoredMessage> = Vec::new();
 
-        if !thread_id.is_empty() && !cached_threads.iter().any(|t| t.id == thread_id) {
-            let short: String = thread_id.chars().take(8).collect();
-            cached_threads.push(Thread {
-                id: thread_id.clone(),
-                name: format!("Hội thoại {short}"),
-                is_group: is_group_db,
-                ..Default::default()
-            });
-        }
-
-        let Ok(conn) = Connection::open(&temp_db_path) else {
-            continue;
-        };
-
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT SenderId, CliMsgId, GlbMsgId, MsgStatus, MsgType, TimeStamp, MsgContent, BinNet 
-             FROM ChatContent ORDER BY TimeStamp ASC",
-        ) else {
-            continue;
-        };
-
-        let Ok(rows) = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<Vec<u8>>>(7)?,
-            ))
-        }) else {
-            continue;
-        };
-
-        for r in rows.flatten() {
-            let (sender_id_num, cli_msg_id, glb_msg_id, _status, msg_type_num, ts, content_opt, bin_net_opt) = r;
-            let mapped_sender = fid_to_uid.get(&sender_id_num);
-            let is_outgoing = mapped_sender.is_some_and(|u| !my_uid.is_empty() && u == &my_uid)
-                || (!is_group_db && file_fid.is_some_and(|f| sender_id_num > 0 && sender_id_num != f));
-            let sender_id = if is_outgoing {
-                my_uid.clone()
-            } else if let Some(u) = mapped_sender {
-                u.clone()
-            } else if !is_group_db {
-                thread_id.clone()
-            } else {
-                sender_id_num.to_string()
-            };
-            let sender_name = if is_outgoing { my_name.clone() } else { String::new() };
-
-            let msg_id = if glb_msg_id > 0 {
-                glb_msg_id.to_string()
-            } else {
-                cli_msg_id.to_string()
+        for (name, temp_db_path, file_fid, is_group_db) in &extracted_files {
+            let Some(thread_id) = id_map.get(name).cloned() else {
+                continue;
             };
 
-            let mut text = content_opt.unwrap_or_default().trim().to_string();
-            let mut msg_type = "webchat".to_string();
-
-            if text.is_empty() {
-                if let Some(bn) = &bin_net_opt {
-                    let s_latin = String::from_utf8_lossy(bn);
-                    if let Some(pos) = s_latin.find("maps.app.goo.gl") {
-                        msg_type = "chat.link".to_string();
-                        let sub = &s_latin[pos..];
-                        let end_url = sub.find(['"', '}', '\\', ' ']).unwrap_or(sub.len());
-                        let url = format!("https://{}", &sub[..end_url]);
-                        text = format!("Tôi đang trên đường tới. Bạn có thể xem tiến độ đi đường và thời gian đến của tôi trên Maps: {url}");
-                    } else if msg_type_num == 10 {
-                        msg_type = "chat.sticker".to_string();
-                        text = "[Nhãn dán]".to_string();
-                    } else if msg_type_num == 3 {
-                        msg_type = "chat.photo".to_string();
-                        text = "[Hình ảnh]".to_string();
-                    } else if msg_type_num == 12 {
-                        msg_type = "chat.link".to_string();
-                        text = "[Liên kết]".to_string();
-                    }
-                }
+            if !thread_id.is_empty() && !cached_threads.iter().any(|t| t.id == thread_id) {
+                let short: String = thread_id.chars().take(8).collect();
+                cached_threads.push(Thread {
+                    id: thread_id.clone(),
+                    name: format!("Hội thoại {short}"),
+                    is_group: *is_group_db,
+                    ..Default::default()
+                });
             }
 
-            if text.is_empty() {
-                if msg_type_num == 10 {
-                    text = "[Nhãn dán]".to_string();
-                } else if msg_type_num == 3 {
-                    text = "[Hình ảnh]".to_string();
-                } else if msg_type_num == 12 {
-                    text = "[Liên kết]".to_string();
-                }
-            }
-
-            let sm = StoredMessage {
-                msg_id,
-                thread_id: thread_id.clone(),
-                sender_id,
-                sender_name,
-                text,
-                msg_type,
-                ts,
-                is_outgoing,
-                raw_json: String::new(),
+            let Ok(conn) = Connection::open(temp_db_path) else {
+                continue;
             };
 
-            if store.upsert_message(&sm).unwrap_or(false) {
-                total_imported += 1;
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT SenderId, CliMsgId, GlbMsgId, MsgStatus, MsgType, TimeStamp, MsgContent, BinNet \
+                 FROM ChatContent ORDER BY TimeStamp ASC",
+            ) else {
+                continue;
+            };
+
+            let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<Vec<u8>>>(7)?,
+                ))
+            }) else {
+                continue;
+            };
+
+            for r in rows.flatten() {
+                let (
+                    sender_id_num,
+                    cli_msg_id,
+                    glb_msg_id,
+                    _status,
+                    msg_type_num,
+                    ts,
+                    content_opt,
+                    bin_net_opt,
+                ) = r;
+                let mapped_sender = fid_to_uid.get(&sender_id_num);
+                let is_outgoing = mapped_sender
+                    .is_some_and(|u| !my_uid.is_empty() && u == &my_uid)
+                    || (!is_group_db
+                        && file_fid.is_some_and(|f| sender_id_num > 0 && sender_id_num != f));
+                let sender_id = if is_outgoing {
+                    my_uid.clone()
+                } else if let Some(u) = mapped_sender {
+                    u.clone()
+                } else if !is_group_db {
+                    thread_id.clone()
+                } else {
+                    sender_id_num.to_string()
+                };
+                let sender_name = if is_outgoing {
+                    my_name.clone()
+                } else {
+                    String::new()
+                };
+
+                let msg_id = if glb_msg_id > 0 {
+                    glb_msg_id.to_string()
+                } else {
+                    cli_msg_id.to_string()
+                };
+
+                let normalized = crate::sync_proto::normalize_v1_chat_content(
+                    msg_type_num,
+                    content_opt.as_deref(),
+                    bin_net_opt.as_deref(),
+                    is_outgoing,
+                );
+
+                pending_messages.push(crate::store::StoredMessage {
+                    msg_id,
+                    thread_id: thread_id.clone(),
+                    sender_id,
+                    sender_name,
+                    text: normalized.text,
+                    msg_type: normalized.msg_type,
+                    ts,
+                    is_outgoing,
+                    raw_json: normalized.raw_json,
+                });
             }
         }
-    }
 
-    let _ = std::fs::remove_dir_all(&temp_dir);
+        store.conn.execute_batch("BEGIN")?;
+        let upsert_res = (|| -> Result<usize> {
+            let mut imported = 0usize;
+            for sm in &pending_messages {
+                if store.upsert_message(sm)? {
+                    imported += 1;
+                }
+            }
+            Ok(imported)
+        })();
+        let total_imported = match upsert_res {
+            Ok(imported) => {
+                store.conn.execute_batch("COMMIT")?;
+                imported
+            }
+            Err(err) => {
+                let _ = store.conn.execute_batch("ROLLBACK");
+                return Err(err);
+            }
+        };
 
-    let _ = store.hydrate_threads(&mut cached_threads, 50);
-    crate::chat::save_threads_cache_for(&uin, &cached_threads);
+        let _ = store.hydrate_threads(&mut cached_threads, 50);
+        crate::chat::save_threads_cache_for(&uin, &cached_threads);
+        Ok(total_imported)
+    })
+    .await??;
 
-    // Notify Zalo server and phone that snapshot is downloaded, dismissing mobile spinner
     let _ = crate::chat::clean_sync(s, &pub_key_b64).await;
     clear_sync_keys();
 
