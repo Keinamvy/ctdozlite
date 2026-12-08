@@ -5947,23 +5947,20 @@ impl ZaloGuiApp {
                                         }
                                     };
                                 let single_line_header = sub_status_lbl.is_empty();
-                                let header_layout = if single_line_header {
-                                    Layout::left_to_right(Align::Center)
-                                } else {
-                                    Layout::top_down(Align::Min)
-                                };
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(left_info_w, 40.0),
-                                    header_layout,
+                                    Layout::top_down(Align::Min),
                                     |ui| {
                                         ui.set_max_width(left_info_w);
                                         let clip_rect = ui.max_rect().expand2(Vec2::new(0.0, 2.0));
                                         ui.set_clip_rect(clip_rect.intersect(ui.clip_rect()));
                                         ui.spacing_mut().item_spacing.y = 2.0;
-                                        if !single_line_header {
+                                        if single_line_header {
+                                            ui.add_space(9.0);
+                                        } else {
                                             ui.add_space(1.0);
                                         }
-                                        ui.horizontal_centered(|ui| {
+                                        ui.horizontal(|ui| {
                                             let name_max = if header_narrow { 24 } else if header_compact { 16 } else { 24 };
                                             let name_size = if single_line_header { 17.0 } else { 15.5 };
                                             ui.add(
