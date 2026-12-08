@@ -11,8 +11,10 @@ use zalo_rust::history_sync::{
 };
 use zalo_rust::socket::{extract_queue_cursor, pull_frame_with_cursor, CMD_CTRL_PULL_CTRL};
 use zalo_rust::store::{persist_threads, MessageStore, StoredMessage};
+#[cfg(feature = "wasm-zproto")]
 use zalo_rust::zproto_host::ZprotoHost;
 
+#[cfg(feature = "wasm-zproto")]
 #[test]
 fn zproto_host_rejects_different_invalid_bytes_after_loading_a_module() {
     let wasm = [
