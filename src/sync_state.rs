@@ -475,6 +475,8 @@ pub struct SyncV2SessionState {
     last_dispatched_idx: Option<u32>,
     options: SyncSessionOptions,
     batch_timer: BatchWaitTimer,
+    /// Grace window after `isLast == true` before completing when Zalo Mobile skips empty batch indices.
+    last_activity_at: Option<Instant>,
     progress_tx: watch::Sender<SyncProgressSnapshot>,
     session_record_tx: watch::Sender<SessionRecordWaitState>,
 }
@@ -517,6 +519,7 @@ impl SyncV2SessionState {
             last_dispatched_idx: None,
             options,
             batch_timer,
+            last_activity_at: None,
             progress_tx,
             session_record_tx,
         }
@@ -762,8 +765,25 @@ impl SyncV2SessionState {
     }
 
     /// Checks whether the armed timer has expired at `now`, transitioning to `Failed` if so.
+    ///
+    /// When `isLast == true` has already arrived (`total_batches.is_some()`) and Zalo Mobile
+    /// skipped empty batch indices, transitions cleanly to [`SyncSessionStep::Fulfilled`] after
+    /// a 3-second quiet grace window instead of stalling until the 30-second batch timeout.
     pub fn check_timeout_at(&mut self, now: Instant) -> Option<SyncFailureReason> {
         if self.step.is_terminal() {
+            return None;
+        }
+        if self.total_batches.is_some()
+            && self.step == SyncSessionStep::ReceivingBackup
+            && !self.mobile_idle
+            && !self.responsed_batch_ids.is_empty()
+            && self.last_activity_at.is_some_and(|t| {
+                now.saturating_duration_since(t) >= Duration::from_millis(3_000)
+            })
+        {
+            self.step = SyncSessionStep::Fulfilled;
+            self.batch_timer.clear();
+            self.broadcast_snapshot();
             return None;
         }
         let kind = self.batch_timer.expired_kind_at(now)?;
@@ -942,6 +962,7 @@ impl SyncV2SessionState {
                     return true;
                 }
                 self.responsed_batch_ids.insert(batch_idx);
+                self.last_activity_at = Some(now);
                 self.pending_batches.insert(
                     batch_idx,
                     PendingSyncBatch {
@@ -974,6 +995,7 @@ impl SyncV2SessionState {
                     return false;
                 }
                 self.mobile_idle = false;
+                self.last_activity_at = Some(now);
                 if let Some(batch_idx) = idx {
                     self.responsed_batch_ids.insert(*batch_idx);
                     self.total_batches = Some(batch_idx.saturating_add(1));
@@ -1011,6 +1033,7 @@ impl SyncV2SessionState {
                     return true;
                 }
                 self.mobile_idle = false;
+                self.last_activity_at = Some(now);
                 if let Some(batch_idx) = idx {
                     self.responsed_batch_ids.insert(*batch_idx);
                     if *is_last {
