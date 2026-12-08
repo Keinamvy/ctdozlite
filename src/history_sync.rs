@@ -2891,6 +2891,14 @@ impl SyncV2InflightGuard {
         Self { run_gen }
     }
 
+    /// Returns `true` while this guard still belongs to the active sync run generation.
+    #[must_use]
+    pub fn is_current_run(&self) -> bool {
+        SYNC_V2_RUN_STATE
+            .lock()
+            .is_ok_and(|st| st.run_gen == self.run_gen)
+    }
+
     /// Increment the committed message counter only if this guard still belongs to the active run.
     pub fn record_imported(&self, n: usize) -> usize {
         match SYNC_V2_RUN_STATE.lock() {

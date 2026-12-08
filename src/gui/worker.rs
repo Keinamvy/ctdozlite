@@ -293,29 +293,33 @@ pub(super) async fn handle_mobile_sync_controls(
                 .await
                 {
                     Ok(count) => {
-                        let total = v1_guard.record_imported(count);
-                        let note = format!("🎉 Đã giải mã & đồng bộ thành công {total} tin nhắn từ điện thoại vào ứng dụng!");
-                        crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
-                        if session_matches_active(&s) {
-                            let epoch = crate::account_manager::account_epoch();
-                            let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
-                            let updated = crate::chat::load_threads_cache_for(&uin);
-                            if session_matches_active(&s)
-                                && crate::account_manager::account_epoch() == epoch
-                            {
-                                let _ = gui_tx.send(GuiEvent::SyncThreadsUpdated {
-                                    account: uin.clone(),
-                                    epoch,
-                                    threads: updated,
-                                });
+                        if v1_guard.is_current_run() {
+                            let total = v1_guard.record_imported(count);
+                            let note = format!("🎉 Đã giải mã & đồng bộ thành công {total} tin nhắn từ điện thoại vào ứng dụng!");
+                            crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
+                            if session_matches_active(&s) {
+                                let epoch = crate::account_manager::account_epoch();
+                                let _ = gui_tx.send(GuiEvent::StatusUpdate(note));
+                                let updated = crate::chat::load_threads_cache_for(&uin);
+                                if session_matches_active(&s)
+                                    && crate::account_manager::account_epoch() == epoch
+                                {
+                                    let _ = gui_tx.send(GuiEvent::SyncThreadsUpdated {
+                                        account: uin.clone(),
+                                        epoch,
+                                        threads: updated,
+                                    });
+                                }
                             }
                         }
                     }
                     Err(e) => {
-                        let err_note = format!("⚠️ Không thể giải mã gói đồng bộ ({file_name}): {e}");
-                        crate::history_sync::set_last_mobile_sync_status(Some(err_note.clone()));
-                        if session_matches_active(&s) {
-                            let _ = gui_tx.send(GuiEvent::StatusUpdate(err_note));
+                        if v1_guard.is_current_run() {
+                            let err_note = format!("⚠️ Không thể giải mã gói đồng bộ ({file_name}): {e}");
+                            crate::history_sync::set_last_mobile_sync_status(Some(err_note.clone()));
+                            if session_matches_active(&s) {
+                                let _ = gui_tx.send(GuiEvent::StatusUpdate(err_note));
+                            }
                         }
                     }
                 }
