@@ -12218,68 +12218,187 @@ pub async fn wake_phone_sync_v2(s: &Session) -> Result<String> {
     Ok(sync_id)
 }
 
+/// Default timeout (`10_000 ms`) for outbound Sync V2/V1 HTTP control and ID-resolution calls.
+pub const SYNC_HTTP_TIMEOUT_MS: u64 = 10_000;
+/// Maximum global noised IDs per `/api/gid/decrypt` (`12054`) or `/api/gid/encrypt` (`12053`) call.
+pub const SYNC_GID_CHUNK_SIZE: usize = 100;
+/// Maximum IDs per `/api/znoise` (`12390`) call.
+pub const SYNC_ZNOISE_CHUNK_SIZE: usize = 200;
+/// Recommended maximum queries per Sync V2 `cmd 590`/`12888` request (server enforces `< 30`).
+pub const SYNC2_MAX_QUERIES_PER_REQUEST: usize = 25;
+/// Hard server ceiling on queries per Sync V2 request (`< 30`).
+pub const SYNC2_HARD_QUERY_LIMIT: usize = 30;
+/// Default batch size for Sync V2 message/conversation transfer (`main-startup:86493`).
+pub const SYNC2_DEFAULT_BATCH_SIZE: u32 = 2_000;
+/// Upper bound timestamp (`Number.MAX_SAFE_INTEGER`) for full-range Sync V2 queries.
+pub const SYNC2_MAX_TS_RANGE_END: i64 = 9_007_199_254_740_991;
+/// High priority (`0`) for conversation discovery and preview Sync V2 queries.
+pub const SYNC2_PRIORITY_HIGH: u8 = 0;
+/// Normal priority (`1`) for bulk Sync V2 message queries.
+pub const SYNC2_PRIORITY_NORMAL: u8 = 1;
+
+static SYNC2_USSIDX_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Return the next monotonic `ussidx` counter for Sync V2 requests.
+pub fn next_sync_v2_ussidx() -> u64 {
+    SYNC2_USSIDX_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Reset the monotonic `ussidx` counter (for a fresh user sync session).
+pub fn reset_sync_v2_ussidx() {
+    SYNC2_USSIDX_SEQ.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Target database type for a Sync V2 request (`req.type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sync2RequestType {
+    Conversation,
+    Message,
+}
+
+impl Sync2RequestType {
+    /// Wire representation of `req.type` (`"conversation"` or `"message"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Conversation => "conversation",
+            Self::Message => "message",
+        }
+    }
+}
+
+/// One Sync V2 query range entry inside `req.queries`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Sync2QuerySpec {
+    pub partition: String,
+    pub from: i64,
+    pub to: i64,
+    pub limit: i64,
+}
+
+/// Build a Sync V2 `requestSync` payload from explicit keys, request type, priority (`0 = HIGH`,
+/// `1 = NORMAL`), monotonic `ussidx`, and incremental `from`/`to` queries.
+///
+/// Enforces `1 <= queries.len() <= SYNC2_MAX_QUERIES_PER_REQUEST` (strictly `< 30`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_sync_v2_payload_from_parts(
+    sync_id: &str,
+    ik_pub: &str,
+    ek_pub: &str,
+    temp_key: &str,
+    device_name: &str,
+    req_type: Sync2RequestType,
+    priority: u8,
+    ussidx: u64,
+    queries: &[Sync2QuerySpec],
+) -> Result<Value> {
+    if queries.is_empty() {
+        anyhow::bail!("sync v2 request requires at least one query");
+    }
+    if queries.len() > SYNC2_MAX_QUERIES_PER_REQUEST || queries.len() >= SYNC2_HARD_QUERY_LIMIT {
+        anyhow::bail!(
+            "sync v2 request has {} queries; maximum allowed is {} (< {})",
+            queries.len(),
+            SYNC2_MAX_QUERIES_PER_REQUEST,
+            SYNC2_HARD_QUERY_LIMIT
+        );
+    }
+    let normalized_priority = if priority == SYNC2_PRIORITY_HIGH {
+        SYNC2_PRIORITY_HIGH
+    } else {
+        SYNC2_PRIORITY_NORMAL
+    };
+    Ok(json!({
+        "syncId": sync_id,
+        "syncType": 0,
+        "ek": ek_pub,
+        "ik": ik_pub,
+        "toDevice": 0,
+        "tempKey": temp_key,
+        "deviceName": device_name,
+        "req": {
+            "type": req_type.as_str(),
+            "priority": normalized_priority,
+            "queries": queries,
+            "batchSize": SYNC2_DEFAULT_BATCH_SIZE
+        },
+        "ver": 1,
+        "ussidx": ussidx
+    }))
+}
+
+/// Build a Sync V2 `requestSync` payload using the active session keys, explicit request type,
+/// priority (`0 = HIGH`, `1 = NORMAL`), `ussidx`, and incremental `from`/`to` queries.
+pub fn build_sync_v2_payload_with_options(
+    s: &Session,
+    sync_id: &str,
+    req_type: Sync2RequestType,
+    priority: u8,
+    ussidx: u64,
+    queries: &[Sync2QuerySpec],
+) -> Result<Value> {
+    let temp_key = crate::history_sync::latest_mobile_temp_key();
+    let keys = crate::history_sync::current_v2_keys()
+        .map_err(|_| anyhow::anyhow!("chưa có khóa Sync V2 — gọi wake_phone_sync_v2 trước"))?;
+    build_sync_v2_payload_from_parts(
+        sync_id,
+        &keys.ik_pub,
+        &keys.ek_pub,
+        &temp_key,
+        &s.computer_name,
+        req_type,
+        priority,
+        ussidx,
+        queries,
+    )
+}
+
 /// Tạo payload cho SyncFull v2 request theo đúng Zalo PC (`shared-worker.js:282247` & `314736`).
-/// Khi `partitions` rỗng: gửi `type: "conversation"` với partition `"conversations"`.
-/// Khi `partitions` có phần tử: gửi `type: "message"` với queries tương ứng.
+/// Khi `partitions` rỗng: gửi `type: "conversation"` với `priority = 0` (`HIGH`).
+/// Khi `partitions` có phần tử: gửi `type: "message"` với tối đa `25` (`< 30`) queries.
 pub fn build_sync_v2_payload(
     s: &Session,
     sync_id: &str,
     partitions: &[String],
 ) -> Result<serde_json::Value> {
-    let temp_key = crate::history_sync::latest_mobile_temp_key();
-    let keys = crate::history_sync::current_v2_keys()
-        .map_err(|_| anyhow::anyhow!("chưa có khóa Sync V2 — gọi wake_phone_sync_v2 trước"))?;
-    let (ik_pub, ek_pub) = (keys.ik_pub, keys.ek_pub);
-
-    // Zalo PC 26.11.12 `shared-worker.js` uses 1_000 for conversations and 100_000 for messages;
-    // keeping limits within i32 prevents mobile JSON/protobuf decoders from rejecting the request.
-    let (req_type, queries) = if partitions.is_empty() {
+    let (req_type, priority, queries) = if partitions.is_empty() {
         (
-            "conversation",
-            vec![json!({
-                "partition": "",
-                "from": 0,
-                "to": 9_007_199_254_740_991_i64,
-                "limit": 1_000_i64
-            })],
+            Sync2RequestType::Conversation,
+            SYNC2_PRIORITY_HIGH,
+            vec![Sync2QuerySpec {
+                partition: String::new(),
+                from: 0,
+                to: SYNC2_MAX_TS_RANGE_END,
+                limit: 1_000,
+            }],
         )
     } else {
-        let q: Vec<serde_json::Value> = partitions
+        let q: Vec<Sync2QuerySpec> = partitions
             .iter()
+            .take(SYNC2_MAX_QUERIES_PER_REQUEST)
             .map(|p| {
                 let partition_str = if p.starts_with("oneone/") || p.starts_with("group/") {
                     p.clone()
                 } else {
                     format!("oneone/{p}")
                 };
-                json!({
-                    "partition": partition_str,
-                    "from": 0,
-                    "to": 9_007_199_254_740_991_i64,
-                    "limit": 100_000_i64
-                })
+                Sync2QuerySpec {
+                    partition: partition_str,
+                    from: 0,
+                    to: SYNC2_MAX_TS_RANGE_END,
+                    limit: 100_000,
+                }
             })
             .collect();
-        ("message", q)
+        (Sync2RequestType::Message, SYNC2_PRIORITY_NORMAL, q)
     };
-
-    Ok(json!({
-        "syncId": sync_id,
-        "syncType": 0, // No.d.SyncFull = 0
-        "ek": ek_pub,
-        "ik": ik_pub,
-        "toDevice": 0, // No.c.Mobile = 0
-        "tempKey": temp_key,
-        "deviceName": s.computer_name,
-        "req": {
-            "type": req_type,
-            "priority": 1,
-            "queries": queries,
-            "batchSize": 2000
-        },
-        "ver": 1,
-        "ussidx": 0
-    }))
+    build_sync_v2_payload_with_options(
+        s,
+        sync_id,
+        req_type,
+        priority,
+        next_sync_v2_ussidx(),
+        &queries,
+    )
 }
 
 /// Gửi yêu cầu đồng bộ tin nhắn qua HTTP endpoint `/api/transfer-sync-v2/request-sync` (cmd `12888`, file domain).
@@ -12297,26 +12416,406 @@ pub async fn request_phone_sync_v2_http(
         "data": sync_data.to_string()
     });
     let params = s.encoded_params(&body)?;
-    let path = format!(
+    let get_path = format!(
         "/api/transfer-sync-v2/request-sync?{}&params={params}",
         s.common_params()
     );
-    if let Ok(resp) = s.get_endpoint("file", &path).await {
+    let timeout = std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS);
+    if let Ok(Ok(resp)) = tokio::time::timeout(timeout, s.get_endpoint("file", &get_path)).await {
         let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
         if dec.get("error_code").and_then(Value::as_i64) == Some(0) {
             return Ok(dec);
         }
     }
-    let get_url = format!(
-        "{}/api/transfer-sync-v2/request-sync?{}&params={params}",
-        s.domains.file,
-        s.common_params()
-    );
-    let resp = match s.get(&get_url).await {
-        Ok(v) => v,
-        Err(_) => s.post_form(&get_url, format!("params={params}")).await?,
-    };
+    let post_path = format!("/api/transfer-sync-v2/request-sync?{}", s.common_params());
+    let resp = tokio::time::timeout(
+        timeout,
+        s.post_endpoint_form("file", &post_path, format!("params={params}")),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timeout /api/transfer-sync-v2/request-sync"))??;
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+}
+
+/// Build the JSON payload for `POST /api/syncmsg/confirm` (`cmd 12111`, `"auth"` domain).
+pub fn build_confirm_sync_msg_body(sync_id: &str, confirmed: bool, imei: &str) -> Value {
+    json!({
+        "syncId": sync_id,
+        "confirmed": i32::from(confirmed),
+        "imei": imei
+    })
+}
+
+/// Confirm or decline a sync message session (`POST /api/syncmsg/confirm`, cmd `12111`,
+/// `"auth"` domain) with an explicit `10_000 ms` timeout.
+pub async fn confirm_sync_msg(s: &Session, sync_id: &str, confirmed: bool) -> Result<Value> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let body = build_confirm_sync_msg_body(sync_id, confirmed, &s.imei);
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/syncmsg/confirm?{}", s.common_params());
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS),
+        s.post_endpoint_form("auth", &path, format!("params={params}")),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timeout /api/syncmsg/confirm"))??;
+    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+}
+
+/// Build the JSON payload for `POST /api/sync_action/media` (`cmd 16213`, `"sync_action"` domain).
+pub fn build_sync_media_actions_body(sync_list: &Value, imei: &str) -> Value {
+    json!({
+        "syncList": sync_list.to_string(),
+        "imei": imei
+    })
+}
+
+/// Submit post-sync media actions (`POST /api/sync_action/media`, cmd `16213`, `"sync_action"` domain)
+/// with an explicit `10_000 ms` timeout.
+pub async fn submit_sync_media_actions(s: &Session, sync_list: &Value) -> Result<Value> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let body = build_sync_media_actions_body(sync_list, &s.imei);
+    let params = s.encoded_params(&body)?;
+    let path = format!("/api/sync_action/media?{}", s.common_params());
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS),
+        s.post_endpoint_form("sync_action", &path, format!("params={params}")),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timeout /api/sync_action/media"))??;
+    Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
+}
+
+/// Build the JSON payload for `GET /api/gid/decrypt` (`cmd 12054`, `"profile"` domain).
+pub fn build_decrypt_global_noise_ids_body(global_uids: &[String]) -> Value {
+    let inner = serde_json::to_string(global_uids).unwrap_or_else(|_| "[]".to_string());
+    json!({
+        "globalUids": inner
+    })
+}
+
+/// Parse a decrypted `/api/gid/decrypt` response into a `global_id -> local_uid` map.
+pub fn parse_decrypt_global_noise_ids_response(
+    dec: &Value,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let data = dec.get("data").unwrap_or(dec);
+    if let Some(obj) = data.as_object() {
+        for (global, val) in obj {
+            let local = match val {
+                Value::String(s) => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            if !global.trim().is_empty() && !local.is_empty() && local != "0" {
+                out.insert(global.trim().to_string(), local);
+            }
+        }
+    }
+    out
+}
+
+/// Resolve base32 global noised IDs to canonical numeric UIDs via `GET /api/gid/decrypt`
+/// (`cmd 12054`, `"profile"` domain), chunked at 100 IDs per request with a `10_000 ms` timeout.
+pub async fn decrypt_global_noise_ids(
+    s: &Session,
+    global_uids: &[String],
+) -> Result<std::collections::HashMap<String, String>> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let mut combined = std::collections::HashMap::new();
+    if global_uids.is_empty() {
+        return Ok(combined);
+    }
+    let timeout = std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS);
+    for chunk in global_uids.chunks(SYNC_GID_CHUNK_SIZE) {
+        let body = build_decrypt_global_noise_ids_body(chunk);
+        let params = s.encoded_params(&body)?;
+        let path = format!("/api/gid/decrypt?{}&params={params}", s.common_params());
+        let resp = tokio::time::timeout(timeout, s.get_endpoint("profile", &path))
+            .await
+            .map_err(|_| anyhow::anyhow!("timeout /api/gid/decrypt"))??;
+        let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+        if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = dec
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                anyhow::bail!("/api/gid/decrypt error_code={code}: {msg}");
+            }
+        }
+        combined.extend(parse_decrypt_global_noise_ids_response(&dec));
+    }
+    Ok(combined)
+}
+
+/// Build the JSON payload for `GET /api/gid/encrypt` (`cmd 12053`, `"profile"` domain).
+pub fn build_encrypt_global_noise_ids_body(noise_uids: &[String]) -> Value {
+    json!({
+        "noiseUids": noise_uids
+    })
+}
+
+/// Parse a decrypted `/api/gid/encrypt` response into a `noise_uid -> global_id` map.
+pub fn parse_encrypt_global_noise_ids_response(
+    dec: &Value,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let data = dec.get("data").unwrap_or(dec);
+    if let Some(obj) = data.as_object() {
+        for (noise_uid, val) in obj {
+            let global = match val {
+                Value::String(s) => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            if !noise_uid.trim().is_empty() && !global.is_empty() && global != "0" {
+                out.insert(noise_uid.trim().to_string(), global);
+            }
+        }
+    }
+    out
+}
+
+/// Encrypt noise UIDs to global noised IDs via `GET /api/gid/encrypt` (`cmd 12053`,
+/// `"profile"` domain), chunked at 100 IDs per request with a `10_000 ms` timeout.
+pub async fn encrypt_global_noise_ids(
+    s: &Session,
+    noise_uids: &[String],
+) -> Result<std::collections::HashMap<String, String>> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let mut combined = std::collections::HashMap::new();
+    if noise_uids.is_empty() {
+        return Ok(combined);
+    }
+    let timeout = std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS);
+    for chunk in noise_uids.chunks(SYNC_GID_CHUNK_SIZE) {
+        let body = build_encrypt_global_noise_ids_body(chunk);
+        let params = s.encoded_params(&body)?;
+        let path = format!("/api/gid/encrypt?{}&params={params}", s.common_params());
+        let resp = tokio::time::timeout(timeout, s.get_endpoint("profile", &path))
+            .await
+            .map_err(|_| anyhow::anyhow!("timeout /api/gid/encrypt"))??;
+        let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+        if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = dec
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                anyhow::bail!("/api/gid/encrypt error_code={code}: {msg}");
+            }
+        }
+        combined.extend(parse_encrypt_global_noise_ids_response(&dec));
+    }
+    Ok(combined)
+}
+
+/// Bidirectional map between canonical PC conversation/user IDs and global noised IDs (`/api/znoise`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ZNoiseIdMap {
+    pub local_to_global: std::collections::HashMap<String, String>,
+    pub global_to_local: std::collections::HashMap<String, String>,
+}
+
+fn strip_sync_group_prefix(id: &str) -> Option<&str> {
+    if let Some(rest) = id
+        .strip_prefix("group/")
+        .or_else(|| id.strip_prefix("group_"))
+    {
+        return (!rest.is_empty()).then_some(rest);
+    }
+    if !id.starts_with("group") {
+        if let Some(rest) = id.strip_prefix('g') {
+            return (!rest.is_empty()).then_some(rest);
+        }
+    }
+    None
+}
+
+fn is_canonical_sync_thread_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let digits = trimmed.strip_prefix('g').unwrap_or(trimmed);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_global_noised_sync_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let body = trimmed.strip_prefix('g').unwrap_or(trimmed);
+    body.len() >= 12
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && body.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+impl ZNoiseIdMap {
+    /// Insert a `(local, global)` ID mapping pair in both directions.
+    pub fn insert_pair(&mut self, local: &str, global: &str) {
+        let local = local.trim();
+        let global = global.trim();
+        if local.is_empty() || global.is_empty() {
+            return;
+        }
+        self.local_to_global
+            .insert(local.to_string(), global.to_string());
+        self.global_to_local
+            .insert(global.to_string(), local.to_string());
+        if let Some(bare_global) = strip_sync_group_prefix(global) {
+            self.global_to_local
+                .entry(bare_global.to_string())
+                .or_insert_with(|| strip_sync_group_prefix(local).unwrap_or(local).to_string());
+        }
+        if let Some(bare_local) = strip_sync_group_prefix(local) {
+            self.local_to_global
+                .entry(bare_local.to_string())
+                .or_insert_with(|| global.to_string());
+        }
+    }
+
+    /// Merge another [`ZNoiseIdMap`] into `self`.
+    pub fn merge(&mut self, other: ZNoiseIdMap) {
+        for (local, global) in other.local_to_global {
+            self.insert_pair(&local, &global);
+        }
+    }
+
+    /// Resolve a global noised ID back to its local ID, returning the trimmed input if unknown.
+    pub fn resolve_to_local<'a>(&'a self, id: &'a str) -> &'a str {
+        let trimmed = id.trim();
+        self.global_to_local
+            .get(trimmed)
+            .or_else(|| {
+                trimmed
+                    .strip_prefix('g')
+                    .and_then(|bare| self.global_to_local.get(bare))
+            })
+            .map_or(trimmed, String::as_str)
+    }
+
+    /// Resolve a local ID to its global noised ID if known.
+    pub fn resolve_to_global(&self, local_id: &str) -> Option<&str> {
+        let trimmed = local_id.trim();
+        self.local_to_global
+            .get(trimmed)
+            .or_else(|| {
+                trimmed
+                    .strip_prefix('g')
+                    .and_then(|bare| self.local_to_global.get(bare))
+            })
+            .map(String::as_str)
+    }
+}
+
+/// Build the JSON payload for `GET /api/znoise` (`cmd 12390`, `"zwid"` domain).
+pub fn build_znoise_ids_body(fids: &[String], gids: &[String]) -> Value {
+    json!({
+        "fids": fids,
+        "gids": gids
+    })
+}
+
+/// Parse a decrypted `/api/znoise` response supporting both object maps (`{ local: global }`)
+/// and index-aligned arrays (`{ fids: [...], gids: [...] }`).
+pub fn parse_znoise_response(dec: &Value, fids: &[String], gids: &[String]) -> ZNoiseIdMap {
+    let data = dec.get("data").unwrap_or(dec);
+    let mut out = ZNoiseIdMap::default();
+    for (key, inputs) in [("fids", fids), ("gids", gids)] {
+        match data.get(key) {
+            Some(Value::Object(obj)) => {
+                for (local, val) in obj {
+                    let global = match val {
+                        Value::String(s) => s.trim().to_string(),
+                        Value::Number(n) => n.to_string(),
+                        _ => continue,
+                    };
+                    if !global.is_empty() && global != "0" {
+                        out.insert_pair(local, &global);
+                    }
+                }
+            }
+            Some(Value::Array(arr)) => {
+                for (local, val) in inputs.iter().zip(arr.iter()) {
+                    let mapped = match val {
+                        Value::String(s) => s.trim().to_string(),
+                        Value::Number(n) => n.to_string(),
+                        _ => continue,
+                    };
+                    if mapped.is_empty() || mapped == "0" {
+                        continue;
+                    }
+                    if is_global_noised_sync_id(local) && is_canonical_sync_thread_id(&mapped) {
+                        out.insert_pair(&mapped, local);
+                    } else {
+                        out.insert_pair(local, &mapped);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Resolve friend and group IDs via `GET /api/znoise` (`cmd 12390`, `"zwid"` domain with
+/// automatic `"profile"` failover via `Session::candidates("zwid")`) and explicit `10_000 ms` timeout.
+pub async fn resolve_znoise_ids(
+    s: &Session,
+    fids: &[String],
+    gids: &[String],
+) -> Result<ZNoiseIdMap> {
+    if s.login.is_none() {
+        anyhow::bail!("chưa đăng nhập");
+    }
+    let mut combined = ZNoiseIdMap::default();
+    if fids.is_empty() && gids.is_empty() {
+        return Ok(combined);
+    }
+    let fid_chunks: Vec<&[String]> = if fids.is_empty() {
+        Vec::new()
+    } else {
+        fids.chunks(SYNC_ZNOISE_CHUNK_SIZE).collect()
+    };
+    let gid_chunks: Vec<&[String]> = if gids.is_empty() {
+        Vec::new()
+    } else {
+        gids.chunks(SYNC_ZNOISE_CHUNK_SIZE).collect()
+    };
+    let n_calls = fid_chunks.len().max(gid_chunks.len());
+    let timeout = std::time::Duration::from_millis(SYNC_HTTP_TIMEOUT_MS);
+    for i in 0..n_calls {
+        let f_slice = fid_chunks.get(i).copied().unwrap_or(&[]);
+        let g_slice = gid_chunks.get(i).copied().unwrap_or(&[]);
+        let body = build_znoise_ids_body(f_slice, g_slice);
+        let params = s.encoded_params(&body)?;
+        let path = format!("/api/znoise?{}&params={params}", s.common_params());
+        let resp = tokio::time::timeout(timeout, s.get_endpoint("zwid", &path))
+            .await
+            .map_err(|_| anyhow::anyhow!("timeout /api/znoise"))??;
+        let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+        if let Some(code) = dec.get("error_code").and_then(Value::as_i64) {
+            if code != 0 {
+                let msg = dec
+                    .get("error_message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                anyhow::bail!("/api/znoise error_code={code}: {msg}");
+            }
+        }
+        combined.merge(parse_znoise_response(&dec, f_slice, g_slice));
+    }
+    Ok(combined)
 }
 
 /// Tra cứu danh sách partition (`oneone/<globalId>` và `group/<globalId>`) đúng chuẩn Zalo PC
@@ -12557,6 +13056,46 @@ pub async fn clean_sync(s: &Session, public_key: &str) -> Result<Value> {
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
 }
 
+/// Sync V2 mobile confirmation/transfer status codes (`transfer_status.status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Sync2MobileStatus {
+    Active = 1,
+    Idle = 2,
+    WaitingConfirm = 3,
+    Confirmed = 4,
+    BypassConfirmed = 5,
+    UserReject = 6,
+    UserCancel = 7,
+    MasterDeviceBusy = 8,
+    MasterDeviceLowStorage = 9,
+    MasterDeviceLogout = 10,
+}
+
+impl Sync2MobileStatus {
+    /// Decode a wire integer status (`1..=10`) into [`Sync2MobileStatus`].
+    pub fn from_i64(v: i64) -> Option<Self> {
+        match v {
+            1 => Some(Self::Active),
+            2 => Some(Self::Idle),
+            3 => Some(Self::WaitingConfirm),
+            4 => Some(Self::Confirmed),
+            5 => Some(Self::BypassConfirmed),
+            6 => Some(Self::UserReject),
+            7 => Some(Self::UserCancel),
+            8 => Some(Self::MasterDeviceBusy),
+            9 => Some(Self::MasterDeviceLowStorage),
+            10 => Some(Self::MasterDeviceLogout),
+            _ => None,
+        }
+    }
+
+    /// Return the wire integer representation (`1..=10`).
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
 /// Mobile sync control event received via WebSocket (`cmd 601`/`602`/`603`) or `lp_control`
 /// (`act_type: "transfer_msg" | "syncmsgmb" | "transfer_sync2"`, `main-startup.js:647494`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12564,6 +13103,147 @@ pub enum MobileSyncV1Status {
     Active,
     Idle,
     Failed(i64),
+}
+
+/// Complete typed Sync V2/V1 control event preserving `sync_id`, `SyncV2Batch.idx`,
+/// `SyncV2MobileActive`, and distinct `UserRejected` / `UserCancelled` / `MobileLowStorage` /
+/// `MobileLogout` variants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncControlEventV2 {
+    /// `act == "transfer_after_login"` — carries `temp_key` issued right after QR scan.
+    TransferAfterLogin { temp_key: String },
+    /// `act == "transfer_status"` (`status == 3`) — phone displayed confirmation prompt.
+    WaitingConfirmOnPhone { sync_id: String },
+    /// `act == "transfer_status"` (`status == 1`) — phone resumed active sync upload.
+    SyncV2MobileActive { sync_id: String },
+    /// `act == "transfer_status"` (`status == 2`) — phone went idle/backgrounded.
+    SyncV2MobileIdle { sync_id: String },
+    /// `act == "user_confirm"` (`user_action == 1 | 3`) or `transfer_status` (`status == 4 | 5`).
+    UserConfirmed {
+        sync_id: Option<String>,
+        bypass: bool,
+    },
+    /// `act == "user_confirm"` (`user_action == 0`) or `transfer_status` (`status == 6`).
+    UserRejected { sync_id: Option<String> },
+    /// `act == "transfer_status"` (`status == 7`) — user cancelled an in-progress sync on phone.
+    UserCancelled { sync_id: Option<String> },
+    /// `act == "user_confirm"` (`user_action == 2`) or `transfer_status` (`status == 8`).
+    MobileBusyRestoring { sync_id: Option<String> },
+    /// `act == "transfer_status"` (`status == 9`) — master mobile device is low on storage.
+    MobileLowStorage { sync_id: String },
+    /// `act == "transfer_status"` (`status == 10`) — master mobile device logged out.
+    MobileLogout { sync_id: String },
+    /// `act == "syncmsg_info"` — V1 phone backup archive ready to download.
+    BackupReady {
+        url: String,
+        file_name: String,
+        encrypted_key: String,
+        checksum: String,
+    },
+    /// `act == "upload_batch"` (`act_type == "transfer_sync2"`) — Sync V2 batch with optional `idx`.
+    SyncV2Batch {
+        url: String,
+        sync_id: String,
+        batch_type: u8,
+        idx: Option<u32>,
+        is_last: bool,
+    },
+    /// `act == "upload_batch"` with `err == 0`, empty `msgUrl`, and `isLast == 1`.
+    SyncV2EmptyDone { sync_id: String, idx: Option<u32> },
+    /// V1 `transfer_error` carrying active/idle status or failure code.
+    SyncV1Status {
+        pc_name: String,
+        public_key: String,
+        status: MobileSyncV1Status,
+    },
+    /// `act == "transfer_error"` or `upload_batch` with `err != 0`.
+    SyncV2Error {
+        sync_id: String,
+        err: i64,
+        message: String,
+        is_last: bool,
+    },
+}
+
+impl SyncControlEventV2 {
+    /// Project into the backward-compatible [`MobileSyncControlEvent`] enum.
+    pub fn into_legacy(self) -> Option<MobileSyncControlEvent> {
+        match self {
+            Self::TransferAfterLogin { temp_key } => {
+                Some(MobileSyncControlEvent::TransferAfterLogin { temp_key })
+            }
+            Self::WaitingConfirmOnPhone { sync_id } => {
+                Some(MobileSyncControlEvent::WaitingConfirmOnPhone { sync_id })
+            }
+            Self::SyncV2MobileActive { .. } => None,
+            Self::SyncV2MobileIdle { sync_id } => {
+                Some(MobileSyncControlEvent::SyncV2MobileIdle { sync_id })
+            }
+            Self::UserConfirmed { .. } => Some(MobileSyncControlEvent::UserConfirmed),
+            Self::UserRejected { .. } | Self::UserCancelled { .. } => {
+                Some(MobileSyncControlEvent::UserRejected)
+            }
+            Self::MobileBusyRestoring { .. } => Some(MobileSyncControlEvent::MobileBusyRestoring),
+            Self::MobileLowStorage { sync_id } => Some(MobileSyncControlEvent::SyncV2Error {
+                sync_id,
+                err: 1105,
+                message: "Điện thoại hết dung lượng trống".to_string(),
+                is_last: true,
+            }),
+            Self::MobileLogout { sync_id } => Some(MobileSyncControlEvent::SyncV2Error {
+                sync_id,
+                err: 1107,
+                message: "Zalo trên điện thoại đã đăng xuất".to_string(),
+                is_last: true,
+            }),
+            Self::BackupReady {
+                url,
+                file_name,
+                encrypted_key,
+                checksum,
+            } => Some(MobileSyncControlEvent::BackupReady {
+                url,
+                file_name,
+                encrypted_key,
+                checksum,
+            }),
+            Self::SyncV2Batch {
+                url,
+                sync_id,
+                batch_type,
+                is_last,
+                ..
+            } => Some(MobileSyncControlEvent::SyncV2Batch {
+                url,
+                sync_id,
+                batch_type,
+                is_last,
+            }),
+            Self::SyncV2EmptyDone { sync_id, .. } => {
+                Some(MobileSyncControlEvent::SyncV2EmptyDone { sync_id })
+            }
+            Self::SyncV1Status {
+                pc_name,
+                public_key,
+                status,
+            } => Some(MobileSyncControlEvent::SyncV1Status {
+                pc_name,
+                public_key,
+                status,
+            }),
+            Self::SyncV2Error {
+                sync_id,
+                err,
+                message,
+                is_last,
+            } => Some(MobileSyncControlEvent::SyncV2Error {
+                sync_id,
+                err,
+                message,
+                is_last,
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12610,8 +13290,29 @@ pub enum MobileSyncControlEvent {
     },
 }
 
-/// Extract `transfer_msg` / `syncmsgmb` / `transfer_sync2` events from a control payload.
-pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlEvent> {
+fn parse_sync_json_i64(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str()?.trim().parse().ok())
+}
+
+fn parse_sync_json_u32(v: &Value) -> Option<u32> {
+    v.as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| v.as_i64().and_then(|n| u32::try_from(n).ok()))
+        .or_else(|| v.as_str()?.trim().parse().ok())
+}
+
+fn parse_sync_json_bool_flag(v: &Value) -> bool {
+    v.as_i64()
+        .or_else(|| v.as_str()?.trim().parse().ok())
+        .or_else(|| v.as_bool().map(|b| if b { 1 } else { 0 }))
+        .unwrap_or(0)
+        == 1
+}
+
+/// Extract complete typed [`SyncControlEventV2`] events from a control payload
+/// (`act_type: "transfer_msg" | "syncmsgmb" | "transfer_sync2"`), supporting both
+/// object and stringified-JSON `data` fields.
+pub fn extract_sync_control_events_v2(data_node: &Value) -> Vec<SyncControlEventV2> {
     let mut out = Vec::new();
     let mut candidates: Vec<&Value> = Vec::new();
     if let Some(arr) = data_node.get("controls").and_then(Value::as_array) {
@@ -12648,35 +13349,28 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                 .get("syncId")
                 .and_then(Value::as_str)
                 .unwrap_or("-");
-            let st_log = parsed_data
-                .get("status")
-                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
-            let bt_log = parsed_data
-                .get("batchType")
-                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+            let st_log = parsed_data.get("status").and_then(parse_sync_json_i64);
+            let bt_log = parsed_data.get("batchType").and_then(parse_sync_json_i64);
+            let idx_log = parsed_data.get("idx").and_then(parse_sync_json_u32);
             let err_log = parsed_data
                 .get("err")
                 .or_else(|| parsed_data.get("errorCode"))
-                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
-            let last_log = parsed_data.get("isLast").and_then(|v| {
-                v.as_i64()
-                    .or_else(|| v.as_str()?.parse().ok())
-                    .or_else(|| v.as_bool().map(|b| if b { 1 } else { 0 }))
-            });
+                .and_then(parse_sync_json_i64);
+            let last_log = parsed_data.get("isLast").map(parse_sync_json_bool_flag);
             let has_url = parsed_data
                 .get("msgUrl")
                 .or_else(|| parsed_data.get("url"))
                 .and_then(Value::as_str)
                 .is_some_and(|u| !u.is_empty());
             crate::logger::log_sync(&format!(
-                "ctrl transfer_sync2: act={act} sync={sid_log} status={st_log:?} batchType={bt_log:?} err={err_log:?} isLast={last_log:?} has_url={has_url}"
+                "ctrl transfer_sync2: act={act} sync={sid_log} status={st_log:?} batchType={bt_log:?} idx={idx_log:?} err={err_log:?} isLast={last_log:?} has_url={has_url}"
             ));
         } else if matches!(act_type, "transfer_msg" | "syncmsgmb")
             && !matches!(act, "transfer_after_login" | "transfer_error")
         {
             let ua_log = parsed_data
                 .get("user_action")
-                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+                .and_then(parse_sync_json_i64);
             let has_url = parsed_data
                 .get("url")
                 .and_then(Value::as_str)
@@ -12685,6 +13379,12 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                 "ctrl {act_type}: act={act} user_action={ua_log:?} has_url={has_url}"
             ));
         }
+        let opt_sid = parsed_data
+            .get("syncId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         match act {
             "transfer_after_login" => {
                 if let Some(tk) = parsed_data
@@ -12693,7 +13393,7 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    out.push(MobileSyncControlEvent::TransferAfterLogin {
+                    out.push(SyncControlEventV2::TransferAfterLogin {
                         temp_key: tk.to_string(),
                     });
                 }
@@ -12701,71 +13401,80 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
             "user_confirm" => {
                 let ua = parsed_data
                     .get("user_action")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    .and_then(parse_sync_json_i64)
                     .unwrap_or(-1);
                 if ua == 1 || ua == 3 {
-                    out.push(MobileSyncControlEvent::UserConfirmed);
+                    out.push(SyncControlEventV2::UserConfirmed {
+                        sync_id: opt_sid,
+                        bypass: ua == 3,
+                    });
                 } else if ua == 2 {
-                    out.push(MobileSyncControlEvent::MobileBusyRestoring);
+                    out.push(SyncControlEventV2::MobileBusyRestoring { sync_id: opt_sid });
                 } else if ua == 0 {
-                    out.push(MobileSyncControlEvent::UserRejected);
+                    out.push(SyncControlEventV2::UserRejected { sync_id: opt_sid });
                 }
             }
             "transfer_status" => {
                 let st = parsed_data
                     .get("status")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-                    .unwrap_or(-1);
-                let sid = parsed_data
-                    .get("syncId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
+                    .and_then(parse_sync_json_i64)
+                    .and_then(Sync2MobileStatus::from_i64);
+                let sid = opt_sid.clone().unwrap_or_default();
                 match st {
-                    2 => out.push(MobileSyncControlEvent::SyncV2MobileIdle { sync_id: sid }),
-                    3 => out.push(MobileSyncControlEvent::WaitingConfirmOnPhone { sync_id: sid }),
-                    4 | 5 => out.push(MobileSyncControlEvent::UserConfirmed),
-                    6 | 7 => out.push(MobileSyncControlEvent::UserRejected),
-                    8 => out.push(MobileSyncControlEvent::MobileBusyRestoring),
-                    9 => out.push(MobileSyncControlEvent::SyncV2Error {
-                        sync_id: sid,
-                        err: 1105,
-                        message: "Điện thoại hết dung lượng trống".to_string(),
-                        is_last: true,
-                    }),
-                    10 => out.push(MobileSyncControlEvent::SyncV2Error {
-                        sync_id: sid,
-                        err: 1107,
-                        message: "Zalo trên điện thoại đã đăng xuất".to_string(),
-                        is_last: true,
-                    }),
-                    _ => {}
+                    Some(Sync2MobileStatus::Active) => {
+                        out.push(SyncControlEventV2::SyncV2MobileActive { sync_id: sid });
+                    }
+                    Some(Sync2MobileStatus::Idle) => {
+                        out.push(SyncControlEventV2::SyncV2MobileIdle { sync_id: sid });
+                    }
+                    Some(Sync2MobileStatus::WaitingConfirm) => {
+                        out.push(SyncControlEventV2::WaitingConfirmOnPhone { sync_id: sid });
+                    }
+                    Some(Sync2MobileStatus::Confirmed) => {
+                        out.push(SyncControlEventV2::UserConfirmed {
+                            sync_id: opt_sid,
+                            bypass: false,
+                        });
+                    }
+                    Some(Sync2MobileStatus::BypassConfirmed) => {
+                        out.push(SyncControlEventV2::UserConfirmed {
+                            sync_id: opt_sid,
+                            bypass: true,
+                        });
+                    }
+                    Some(Sync2MobileStatus::UserReject) => {
+                        out.push(SyncControlEventV2::UserRejected { sync_id: opt_sid });
+                    }
+                    Some(Sync2MobileStatus::UserCancel) => {
+                        out.push(SyncControlEventV2::UserCancelled { sync_id: opt_sid });
+                    }
+                    Some(Sync2MobileStatus::MasterDeviceBusy) => {
+                        out.push(SyncControlEventV2::MobileBusyRestoring { sync_id: opt_sid });
+                    }
+                    Some(Sync2MobileStatus::MasterDeviceLowStorage) => {
+                        out.push(SyncControlEventV2::MobileLowStorage { sync_id: sid });
+                    }
+                    Some(Sync2MobileStatus::MasterDeviceLogout) => {
+                        out.push(SyncControlEventV2::MobileLogout { sync_id: sid });
+                    }
+                    None => {}
                 }
             }
             "upload_batch" => {
                 let err = parsed_data
                     .get("err")
                     .or_else(|| parsed_data.get("errorCode"))
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    .and_then(parse_sync_json_i64)
                     .unwrap_or(0);
-                let sid = parsed_data
-                    .get("syncId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("sync_v2_batch")
-                    .to_string();
+                let sid = opt_sid.unwrap_or_else(|| "sync_v2_batch".to_string());
                 let batch_type = parsed_data
                     .get("batchType")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    .and_then(parse_sync_json_i64)
                     .unwrap_or(0) as u8;
+                let idx = parsed_data.get("idx").and_then(parse_sync_json_u32);
                 let is_last = parsed_data
                     .get("isLast")
-                    .and_then(|v| {
-                        v.as_i64()
-                            .or_else(|| v.as_str()?.parse().ok())
-                            .or_else(|| v.as_bool().map(|b| if b { 1 } else { 0 }))
-                    })
-                    .unwrap_or(0)
-                    == 1;
+                    .is_some_and(parse_sync_json_bool_flag);
                 if err != 0 {
                     let message = parsed_data
                         .get("errorMessage")
@@ -12773,7 +13482,7 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                         .and_then(Value::as_str)
                         .unwrap_or("Điện thoại báo lỗi upload batch")
                         .to_string();
-                    out.push(MobileSyncControlEvent::SyncV2Error {
+                    out.push(SyncControlEventV2::SyncV2Error {
                         sync_id: sid,
                         err,
                         message,
@@ -12788,24 +13497,21 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                     .unwrap_or_default()
                     .to_string();
                 if !url.is_empty() {
-                    out.push(MobileSyncControlEvent::SyncV2Batch {
+                    out.push(SyncControlEventV2::SyncV2Batch {
                         url,
                         sync_id: sid,
                         batch_type,
+                        idx,
                         is_last,
                     });
                 } else if is_last && act_type == "transfer_sync2" {
-                    out.push(MobileSyncControlEvent::SyncV2EmptyDone { sync_id: sid });
+                    out.push(SyncControlEventV2::SyncV2EmptyDone { sync_id: sid, idx });
                 } else {
-                    out.push(MobileSyncControlEvent::MobileBusyRestoring);
+                    out.push(SyncControlEventV2::MobileBusyRestoring { sync_id: Some(sid) });
                 }
             }
             "transfer_error" if act_type != "transfer_sync2" => {
-                let number = |field| {
-                    parsed_data
-                        .get(field)
-                        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
-                };
+                let number = |field| parsed_data.get(field).and_then(parse_sync_json_i64);
                 let status = match (number("error_code"), number("status")) {
                     (Some(code), _) if code != 0 => MobileSyncV1Status::Failed(code),
                     (_, Some(1)) => MobileSyncV1Status::Active,
@@ -12819,7 +13525,7 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                     continue;
                 };
                 if !pc_name.is_empty() && !public_key.is_empty() {
-                    out.push(MobileSyncControlEvent::SyncV1Status {
+                    out.push(SyncControlEventV2::SyncV1Status {
                         pc_name: pc_name.to_owned(),
                         public_key: public_key.to_owned(),
                         status,
@@ -12827,36 +13533,26 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                 }
             }
             "transfer_error" => {
-                let sid = parsed_data
-                    .get("syncId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
+                let sid = opt_sid.unwrap_or_default();
                 let err = parsed_data
                     .get("errorCode")
                     .or_else(|| parsed_data.get("err"))
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    .and_then(parse_sync_json_i64)
                     .unwrap_or(-1);
                 let batch_type = parsed_data
                     .get("batchType")
-                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    .and_then(parse_sync_json_i64)
                     .unwrap_or(0) as u8;
                 let is_last = parsed_data
                     .get("isLast")
-                    .and_then(|v| {
-                        v.as_i64()
-                            .or_else(|| v.as_str()?.parse().ok())
-                            .or_else(|| v.as_bool().map(|b| if b { 1 } else { 0 }))
-                    })
-                    .unwrap_or(0)
-                    == 1;
+                    .is_some_and(parse_sync_json_bool_flag);
                 let message = parsed_data
                     .get("errorMessage")
                     .or_else(|| parsed_data.get("message"))
                     .and_then(Value::as_str)
                     .unwrap_or("Điện thoại báo lỗi đồng bộ")
                     .to_string();
-                out.push(MobileSyncControlEvent::SyncV2Error {
+                out.push(SyncControlEventV2::SyncV2Error {
                     sync_id: sid,
                     err,
                     message,
@@ -12886,7 +13582,7 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                     .unwrap_or_default()
                     .to_string();
                 if !url.is_empty() {
-                    out.push(MobileSyncControlEvent::BackupReady {
+                    out.push(SyncControlEventV2::BackupReady {
                         url,
                         file_name,
                         encrypted_key,
@@ -12898,6 +13594,15 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
         }
     }
     out
+}
+
+/// Extract `transfer_msg` / `syncmsgmb` / `transfer_sync2` events from a control payload
+/// in the backward-compatible [`MobileSyncControlEvent`] format.
+pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlEvent> {
+    extract_sync_control_events_v2(data_node)
+        .into_iter()
+        .filter_map(SyncControlEventV2::into_legacy)
+        .collect()
 }
 
 /// Hide or unhide a conversation (`updateItemHiddenChat` @ `compact-app-pc.js:14384423`, cmd `10049`).
