@@ -2596,6 +2596,10 @@ pub struct ZaloGuiApp {
     local_history_request: Option<LocalHistoryRequest>,
     local_history_sequence: u64,
     local_history_failed: bool,
+    /// The open chat was within the scroll-to-bottom button's reach last frame.
+    chat_near_bottom: bool,
+    /// Threads with a "Tải thêm" server request in flight: its rows are drawn, not pinned away.
+    older_load_requested: HashSet<String>,
     quote_jump: Option<QuoteJump>,
     /// Twemoji textures painted over emoji glyphs at the end of each frame.
     color_emoji: color_emoji::ColorEmoji,
@@ -3038,6 +3042,8 @@ impl ZaloGuiApp {
             local_history_request: None,
             local_history_sequence: 0,
             local_history_failed: false,
+            chat_near_bottom: true,
+            older_load_requested: HashSet::new(),
             quote_jump: None,
             color_emoji: Default::default(),
             ime_active: false,
@@ -4901,6 +4907,19 @@ impl ZaloGuiApp {
                                 );
                                 let was_empty = existing.messages.is_empty();
                                 let old_len = existing.messages.len();
+                                // At the bottom of the open chat, its top drawn row stays the top.
+                                let pinned_top = (existing.id == self.chat_render_window.0
+                                    && self.chat_near_bottom
+                                    && !(is_history_delivery
+                                        && self.older_load_requested.contains(&existing.id)))
+                                    .then(|| {
+                                        existing
+                                            .messages
+                                            .get(old_len.saturating_sub(self.chat_render_window.1))
+                                            .map(|m| m.id.clone())
+                                    })
+                                    .flatten()
+                                    .filter(|id| !id.is_empty());
                                 let old_max_ts = existing
                                     .messages
                                     .iter()
@@ -5109,8 +5128,17 @@ impl ZaloGuiApp {
                                             ));
                                         }
                                     }
+                                    // Rows merged above the pinned top (history, queue replay) are not
+                                    // drawn: each batch grew the content above the viewport, so the
+                                    // view jumped up and snapped back. Rows below it are new messages.
                                     if existing.id == self.chat_render_window.0 {
-                                        self.chat_render_window.1 += added;
+                                        self.chat_render_window.1 =
+                                            crate::message_navigation::render_limit_after_merge(
+                                                &existing.messages,
+                                                pinned_top.as_deref(),
+                                                self.chat_render_window.1,
+                                                added,
+                                            );
                                     }
                                 }
                             } else if let Some(existing) = self.threads.iter_mut().find(|t| {
@@ -6596,6 +6624,7 @@ impl ZaloGuiApp {
                         continue;
                     }
                     self.hydrating_threads.remove(&thread_id);
+                    self.older_load_requested.remove(&thread_id);
                     if completed {
                         self.hydrated_threads.insert(thread_id);
                     }

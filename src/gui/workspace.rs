@@ -7625,6 +7625,7 @@ impl ZaloGuiApp {
                     let dist_from_bottom = (chat_scroll_out.content_size.y
                         - (effective_offset_y + chat_scroll_out.inner_rect.height()))
                         .max(0.0);
+                    self.chat_near_bottom = dist_from_bottom <= 180.0;
                     if dist_from_bottom > 180.0 {
                         let btn_size = 36.0;
                         let btn_pos = Pos2::new(
@@ -7681,6 +7682,9 @@ impl ZaloGuiApp {
                     }
                     if widen_window {
                         self.chat_render_window.1 += CHAT_RENDER_STEP;
+                    }
+                    if load_older_clicked {
+                        self.older_load_requested.insert(thread_id.clone());
                     }
                     self.apply_poll_ui(poll_fetches, poll_actions);
                     if let Some(msg) = custom_toast {

@@ -81,3 +81,17 @@ pub fn message_reply_reference(message: &ChatMessage) -> Option<String> {
 pub(crate) fn render_limit_for_target(current: usize, count: usize, target: usize) -> usize {
     current.max(count.saturating_sub(target.saturating_sub(3)))
 }
+
+/// Newest-message window after a merge. While `pinned_top` (the top drawn row, taken at the
+/// bottom of the chat) is still there, rows merged above it stay undrawn; else grow by `added`.
+pub fn render_limit_after_merge(
+    messages: &[ChatMessage],
+    pinned_top: Option<&str>,
+    current: usize,
+    added: usize,
+) -> usize {
+    match pinned_top.and_then(|id| messages.iter().position(|m| m.id == id)) {
+        Some(top) => messages.len() - top,
+        None => current + added,
+    }
+}
