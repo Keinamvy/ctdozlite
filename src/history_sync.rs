@@ -635,7 +635,38 @@ async fn start_sync_v2_session_with_queries(
         }
     };
 
-    match crate::socket::send_sync_message_ws_request_and_wait(&payload).await {
+    let mut ws_res = crate::socket::send_sync_message_ws_request_and_wait(&payload).await;
+    for attempt in 1..=2u8 {
+        if !matches!(
+            ws_res,
+            Err(crate::socket::WsSyncAckError::NotConnected
+                | crate::socket::WsSyncAckError::SocketClosed)
+        ) {
+            break;
+        }
+        crate::logger::log_sync(&format!(
+            "V2 WS cmd 590 gián đoạn, chờ WebSocket kết nối lại (lần thử {attempt}/2)…"
+        ));
+        for _ in 0..32 {
+            if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
+                SyncSessionRegistry::global().remove_session(&sync_id);
+                clear_sync_v2_conv_session(&sync_id);
+                set_active_v2_sync_id(None);
+                return V2StartOutcome::Failed {
+                    reason: SyncFailureReason::UserCancelled,
+                    diagnostic: "Đã hủy đồng bộ tin nhắn từ điện thoại".to_string(),
+                };
+            }
+            if crate::socket::is_connected() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        ws_res = crate::socket::send_sync_message_ws_request_and_wait(&payload).await;
+    }
+
+    match ws_res {
         Ok(ack) if ack.is_ok() => {
             let _ = SyncSessionRegistry::global()
                 .with_session_mut(&sync_id, |st| st.mark_requested());
