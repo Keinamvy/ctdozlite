@@ -37,6 +37,8 @@ pub mod storage_manager;
 pub mod store;
 /// Pure Sync V2 protobuf decoder, message/conversation normalizer, and bounded decompression.
 pub mod sync_proto;
+/// Typed, `sync_id`-keyed Sync V2 session state machine and Idle/Active timer engine.
+pub mod sync_state;
 /// Pure-Rust Sync V2 cryptography matching `libzproto_wasm_bg`.
 pub mod sync_v2_crypto;
 pub mod group_llm;
