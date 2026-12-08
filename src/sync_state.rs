@@ -729,9 +729,9 @@ impl SyncV2SessionState {
     }
 
     /// Marks the session as failed when an accepted message batch exhausts retries or fails decryption,
-    /// overriding `Fulfilled` so the waiter does not report a complete sync with missing messages.
+    /// overriding `Fulfilled` while preserving other terminal states (`FallbackV1`, `Cancelled`, `Rejected`, `Released`).
     pub fn record_batch_import_failure(&mut self, reason: SyncFailureReason) {
-        if self.step.already_released() || matches!(self.step, SyncSessionStep::Cancelled) {
+        if self.step.is_terminal() && self.step != SyncSessionStep::Fulfilled {
             return;
         }
         self.step = SyncSessionStep::Failed(reason.clone());
@@ -1028,8 +1028,11 @@ impl SyncV2SessionState {
                         if !self.seen_unindexed_urls.insert(url.clone()) {
                             if *is_last {
                                 self.last_activity_at = Some(now);
+                                let candidate =
+                                    self.responsed_batch_ids.len().min(u32::MAX as usize) as u32;
                                 self.total_batches = Some(
-                                    self.responsed_batch_ids.len().min(u32::MAX as usize) as u32,
+                                    self.total_batches
+                                        .map_or(candidate, |existing| existing.max(candidate)),
                                 );
                                 if self.is_fulfilled() {
                                     self.step = SyncSessionStep::Fulfilled;
@@ -1049,7 +1052,9 @@ impl SyncV2SessionState {
                     return true;
                 }
                 self.responsed_batch_ids.insert(batch_idx);
-                self.accepted_data_batches = self.accepted_data_batches.saturating_add(1);
+                if matches!(*batch_type, BATCH_TYPE_METADATA_EMBEDDED | BATCH_TYPE_MESSAGE) {
+                    self.accepted_data_batches = self.accepted_data_batches.saturating_add(1);
+                }
                 self.last_activity_at = Some(now);
                 self.pending_batches.insert(
                     batch_idx,

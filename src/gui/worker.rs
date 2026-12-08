@@ -37,7 +37,10 @@ async fn process_sync_v2_msg_batch(
     crate::logger::log_sync(&format!("batch msg về: sync={} last={}", sync_id, is_last));
     match crate::history_sync::import_sync_v2_messages_inner(s, url, Some(sync_id), is_last).await {
         Ok(count) => {
-            let total = crate::history_sync::add_sync_v2_imported_count(count);
+            let total = inflight.as_ref().map_or_else(
+                || crate::history_sync::add_sync_v2_imported_count(count),
+                |g| g.record_imported(count),
+            );
             crate::logger::log_sync(&format!(
                 "msg OK: sync={} count={} total={} last={}",
                 sync_id, count, total, is_last
@@ -333,8 +336,7 @@ pub(super) async fn handle_mobile_sync_controls(
                         Ok((meta, embedded_imported)) => {
                             crate::history_sync::record_sync_v2_session(&sync_id, &meta.session_id);
                             if embedded_imported > 0 {
-                                let total =
-                                    crate::history_sync::add_sync_v2_imported_count(embedded_imported);
+                                let total = inflight.record_imported(embedded_imported);
                                 if session_matches_active(&s) {
                                     let updated = crate::chat::load_threads_cache_for(&uin);
                                     let _ = gui_tx.send(GuiEvent::ThreadsUpdated(updated));

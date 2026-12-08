@@ -2842,12 +2842,20 @@ fn current_v2_session() -> Result<Vec<u8>> {
 static SYNC_V2_SESSIONS: std::sync::Mutex<Vec<(String, String)>> =
     std::sync::Mutex::new(Vec::new());
 
+struct SyncV2RunState {
+    run_gen: u64,
+    inflight: usize,
+    imported_count: usize,
+}
+
 static ACTIVE_V2_SYNC_ID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-static SYNC_V2_IMPORTED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SYNC_V2_RUN_STATE: std::sync::Mutex<SyncV2RunState> = std::sync::Mutex::new(SyncV2RunState {
+    run_gen: 1,
+    inflight: 0,
+    imported_count: 0,
+});
 static SYNC_V2_LAST_SEEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static SYNC_V2_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
-static SYNC_V2_RUN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static PENDING_V2_BATCHES: std::sync::Mutex<Vec<(String, String, bool)>> =
     std::sync::Mutex::new(Vec::new());
 static SYNC_V2_PENDING_LAST_AT_SECS: std::sync::atomic::AtomicU64 =
@@ -2859,18 +2867,36 @@ pub struct SyncV2InflightGuard {
 
 impl SyncV2InflightGuard {
     pub fn enter() -> Self {
-        let run_gen = SYNC_V2_RUN_GEN.load(Ordering::SeqCst);
-        SYNC_V2_INFLIGHT.fetch_add(1, Ordering::SeqCst);
+        let run_gen = match SYNC_V2_RUN_STATE.lock() {
+            Ok(mut st) => {
+                st.inflight = st.inflight.saturating_add(1);
+                st.run_gen
+            }
+            Err(_) => 0,
+        };
         Self { run_gen }
+    }
+
+    /// Increment the committed message counter only if this guard still belongs to the active run.
+    pub fn record_imported(&self, n: usize) -> usize {
+        match SYNC_V2_RUN_STATE.lock() {
+            Ok(mut st) => {
+                if st.run_gen == self.run_gen {
+                    st.imported_count = st.imported_count.saturating_add(n);
+                }
+                st.imported_count
+            }
+            Err(_) => 0,
+        }
     }
 }
 
 impl Drop for SyncV2InflightGuard {
     fn drop(&mut self) {
-        if self.run_gen == SYNC_V2_RUN_GEN.load(Ordering::SeqCst) {
-            let _ = SYNC_V2_INFLIGHT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                Some(v.saturating_sub(1))
-            });
+        if let Ok(mut st) = SYNC_V2_RUN_STATE.lock() {
+            if st.run_gen == self.run_gen {
+                st.inflight = st.inflight.saturating_sub(1);
+            }
         }
     }
 }
@@ -2884,14 +2910,19 @@ pub fn is_sync_v2_last_seen() -> bool {
 }
 
 pub fn sync_v2_inflight_count() -> usize {
-    SYNC_V2_INFLIGHT.load(Ordering::SeqCst)
+    SYNC_V2_RUN_STATE
+        .lock()
+        .map(|st| st.inflight)
+        .unwrap_or(0)
 }
 
 pub fn reset_sync_v2_imported_count() {
-    SYNC_V2_RUN_GEN.fetch_add(1, Ordering::SeqCst);
-    SYNC_V2_IMPORTED_COUNT.store(0, Ordering::Relaxed);
+    if let Ok(mut st) = SYNC_V2_RUN_STATE.lock() {
+        st.run_gen = st.run_gen.saturating_add(1);
+        st.inflight = 0;
+        st.imported_count = 0;
+    }
     SYNC_V2_LAST_SEEN.store(false, Ordering::SeqCst);
-    SYNC_V2_INFLIGHT.store(0, Ordering::SeqCst);
     clear_pending_sync_v2_batches(None);
 }
 
@@ -2985,11 +3016,20 @@ pub fn clear_pending_sync_v2_batches(sync_id: Option<&str>) {
 }
 
 pub fn add_sync_v2_imported_count(n: usize) -> usize {
-    SYNC_V2_IMPORTED_COUNT.fetch_add(n, Ordering::Relaxed) + n
+    match SYNC_V2_RUN_STATE.lock() {
+        Ok(mut st) => {
+            st.imported_count = st.imported_count.saturating_add(n);
+            st.imported_count
+        }
+        Err(_) => 0,
+    }
 }
 
 pub fn sync_v2_imported_count() -> usize {
-    SYNC_V2_IMPORTED_COUNT.load(Ordering::Relaxed)
+    SYNC_V2_RUN_STATE
+        .lock()
+        .map(|st| st.imported_count)
+        .unwrap_or(0)
 }
 
 pub fn set_active_v2_sync_id(sync_id: Option<String>) {
