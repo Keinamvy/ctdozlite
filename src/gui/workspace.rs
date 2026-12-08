@@ -5871,22 +5871,108 @@ impl ZaloGuiApp {
                                 let actions_w = compute_chat_header_actions_width_exact(is_group, header_narrow, show_calls);
                                 let left_info_w =
                                     (ui.available_width() - actions_w).max(24.0);
+                                let is_typing_now = self.settings.show_typing_indicator
+                                    && self.typing_map.get(&thread_id)
+                                        .map(|(_, until)| *until > std::time::Instant::now())
+                                        .unwrap_or(false);
+                                let (sub_status_lbl, sub_status_col): (String, Color32) =
+                                    if is_typing_now {
+                                        let who = self.typing_map.get(&thread_id).map(|(w, _)| w.as_str()).unwrap_or("Đang");
+                                        (format!("✍ {who} đang soạn thảo…"), pal.primary)
+                                    } else if is_group {
+                                        let m_cnt = self.group_members_map.get(&thread_id)
+                                            .map(|m| m.len())
+                                            .or(self.threads.get(self.selected_thread_index).and_then(|t| t.presentation.member_count).map(|c| c as usize))
+                                            .unwrap_or(0);
+                                        let txt = if m_cnt > 0 {
+                                            format!("👥 {m_cnt} thành viên")
+                                        } else if self.fetching_group_members.contains(&thread_id) {
+                                            "👥 Đang tải thành viên…".into()
+                                        } else {
+                                            "Nhóm trò chuyện".into()
+                                        };
+                                        (txt, pal.primary_hover)
+                                    } else if is_cloud_thread {
+                                        ("Lưu trữ đám mây cá nhân".into(), pal.text_secondary)
+                                    } else if is_system_thread {
+                                        ("Tài khoản hệ thống · Official Account".into(), pal.text_secondary)
+                                    } else if is_self_thread {
+                                        ("Tin nhắn cá nhân".into(), pal.text_secondary)
+                                    } else {
+                                        match cur_friendship {
+                                            crate::chat::FriendshipStatus::Friend => {
+                                                match cur_onl {
+                                                    Some((true, lbl)) if !lbl.is_empty() => (
+                                                        lbl.clone(),
+                                                        pal.accent_online,
+                                                    ),
+                                                    Some((false, lbl)) if !lbl.is_empty() => (
+                                                        lbl.clone(),
+                                                        pal.text_secondary,
+                                                    ),
+                                                    _ => (
+                                                        String::new(),
+                                                        pal.text_secondary,
+                                                    ),
+                                                }
+                                            }
+                                            crate::chat::FriendshipStatus::IncomingPending => (
+                                                "Đã gửi lời mời kết bạn cho bạn".into(),
+                                                pal.primary_hover,
+                                            ),
+                                            crate::chat::FriendshipStatus::OutgoingPending => (
+                                                "Đã gửi lời mời kết bạn · Chờ đồng ý".into(),
+                                                pal.warning,
+                                            ),
+                                            crate::chat::FriendshipStatus::Stranger => (
+                                                "Người lạ · Chưa kết bạn trên Zalo".into(),
+                                                Color32::from_rgb(249, 115, 22),
+                                            ),
+                                            crate::chat::FriendshipStatus::Unknown => {
+                                                match cur_onl {
+                                                    Some((true, lbl)) if !lbl.is_empty() => (
+                                                        lbl.clone(),
+                                                        pal.accent_online,
+                                                    ),
+                                                    Some((false, lbl)) if !lbl.is_empty() => (
+                                                        lbl.clone(),
+                                                        pal.text_secondary,
+                                                    ),
+                                                    _ => (
+                                                        "Trò chuyện cá nhân".into(),
+                                                        pal.text_secondary,
+                                                    ),
+                                                }
+                                            }
+                                        }
+                                    };
+                                let single_line_header = sub_status_lbl.is_empty();
+                                let header_layout = if single_line_header {
+                                    Layout::left_to_right(Align::Center)
+                                } else {
+                                    Layout::top_down(Align::Min)
+                                };
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(left_info_w, 40.0),
-                                    Layout::top_down(Align::Min),
+                                    header_layout,
                                     |ui| {
                                         ui.set_max_width(left_info_w);
-                                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                                        let clip_rect = ui.max_rect().expand2(Vec2::new(0.0, 2.0));
+                                        ui.set_clip_rect(clip_rect.intersect(ui.clip_rect()));
                                         ui.spacing_mut().item_spacing.y = 2.0;
-                                        ui.horizontal(|ui| {
+                                        if !single_line_header {
+                                            ui.add_space(1.0);
+                                        }
+                                        ui.horizontal_centered(|ui| {
                                             let name_max = if header_narrow { 24 } else if header_compact { 16 } else { 24 };
+                                            let name_size = if single_line_header { 17.0 } else { 15.5 };
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(truncate_chars(
                                                         &thread_name,
                                                         name_max,
                                                     ))
-                                                    .size(15.0)
+                                                    .size(name_size)
                                                     .color(pal.text_primary)
                                                     .strong(),
                                                 )
@@ -5962,94 +6048,19 @@ impl ZaloGuiApp {
                                                 egui::Frame::none()
                                                     .fill(tag_bg)
                                                     .stroke(Stroke::new(1.0_f32, tag_stroke))
-                                                    .rounding(Rounding::same(4.0))
-                                                    .inner_margin(Margin::symmetric(6.0, 1.5))
+                                                    .rounding(Rounding::same(5.0))
+                                                    .inner_margin(Margin::symmetric(7.0, 2.0))
                                                     .show(ui, |ui| {
                                                         ui.label(
                                                             RichText::new(tag_lbl)
-                                                                .size(10.2)
+                                                                .size(if single_line_header { 11.0 } else { 10.4 })
                                                                 .color(tag_fg)
                                                                 .strong(),
                                                         );
                                                     });
                                             }
                                         });
-                                        let is_typing_now = self.settings.show_typing_indicator
-                                            && self.typing_map.get(&thread_id)
-                                                .map(|(_, until)| *until > std::time::Instant::now())
-                                                .unwrap_or(false);
-                                        let (sub_status_lbl, sub_status_col): (String, Color32) =
-                                            if is_typing_now {
-                                                let who = self.typing_map.get(&thread_id).map(|(w, _)| w.as_str()).unwrap_or("Đang");
-                                                (format!("✍ {who} đang soạn thảo…"), pal.primary)
-                                            } else if is_group {
-                                                let m_cnt = self.group_members_map.get(&thread_id)
-                                                    .map(|m| m.len())
-                                                    .or(self.threads.get(self.selected_thread_index).and_then(|t| t.presentation.member_count).map(|c| c as usize))
-                                                    .unwrap_or(0);
-                                                let txt = if m_cnt > 0 {
-                                                    format!("👥 {m_cnt} thành viên")
-                                                } else if self.fetching_group_members.contains(&thread_id) {
-                                                    "👥 Đang tải thành viên…".into()
-                                                } else {
-                                                    "Nhóm trò chuyện".into()
-                                                };
-                                                (txt, pal.primary_hover)
-                                            } else if is_cloud_thread {
-                                                ("Lưu trữ đám mây cá nhân".into(), pal.text_secondary)
-                                            } else if is_system_thread {
-                                                ("Tài khoản hệ thống · Official Account".into(), pal.text_secondary)
-                                            } else if is_self_thread {
-                                                ("Tin nhắn cá nhân".into(), pal.text_secondary)
-                                            } else {
-                                                match cur_friendship {
-                                                    crate::chat::FriendshipStatus::Friend => {
-                                                        match cur_onl {
-                                                            Some((true, lbl)) if !lbl.is_empty() => (
-                                                                lbl.clone(),
-                                                                pal.accent_online,
-                                                            ),
-                                                            Some((false, lbl)) if !lbl.is_empty() => (
-                                                                lbl.clone(),
-                                                                pal.text_secondary,
-                                                            ),
-                                                            _ => (
-                                                                String::new(),
-                                                                pal.text_secondary,
-                                                            ),
-                                                        }
-                                                    }
-                                                    crate::chat::FriendshipStatus::IncomingPending => (
-                                                        "Đã gửi lời mời kết bạn cho bạn".into(),
-                                                        pal.primary_hover,
-                                                    ),
-                                                    crate::chat::FriendshipStatus::OutgoingPending => (
-                                                        "Đã gửi lời mời kết bạn · Chờ đồng ý".into(),
-                                                        pal.warning,
-                                                    ),
-                                                    crate::chat::FriendshipStatus::Stranger => (
-                                                        "Người lạ · Chưa kết bạn trên Zalo".into(),
-                                                        Color32::from_rgb(249, 115, 22),
-                                                    ),
-                                                    crate::chat::FriendshipStatus::Unknown => {
-                                                        match cur_onl {
-                                                            Some((true, lbl)) if !lbl.is_empty() => (
-                                                                lbl.clone(),
-                                                                pal.accent_online,
-                                                            ),
-                                                            Some((false, lbl)) if !lbl.is_empty() => (
-                                                                lbl.clone(),
-                                                                pal.text_secondary,
-                                                            ),
-                                                            _ => (
-                                                                "Trò chuyện cá nhân".into(),
-                                                                pal.text_secondary,
-                                                            ),
-                                                        }
-                                                    }
-                                                }
-                                            };
-                                        if !sub_status_lbl.is_empty() {
+                                        if !single_line_header {
                                             let sub_resp = ui.add(
                                                 egui::Label::new(
                                                     RichText::new(sub_status_lbl)
