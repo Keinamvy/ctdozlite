@@ -213,10 +213,19 @@ pub(super) async fn handle_mobile_sync_controls(
                     ctx.request_repaint();
                 }
             }
-            SyncControlEventV2::UserConfirmed { .. } => {
+            SyncControlEventV2::UserConfirmed { sync_id, .. } => {
+                if let Some(ref sid) = sync_id {
+                    if !sid.is_empty()
+                        && crate::history_sync::active_v2_sync_id().as_deref()
+                            != Some(sid.as_str())
+                    {
+                        continue;
+                    }
+                }
                 let note = "📲 Điện thoại đã xác nhận đồng bộ — đang nén và đóng gói tin nhắn…".to_string();
-                if crate::history_sync::PHONE_SYNC_V1_REQUESTED
-                    .load(std::sync::atomic::Ordering::Acquire)
+                if sync_id.is_none()
+                    && crate::history_sync::PHONE_SYNC_V1_REQUESTED
+                        .load(std::sync::atomic::Ordering::Acquire)
                 {
                     crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
                 }
@@ -225,10 +234,19 @@ pub(super) async fn handle_mobile_sync_controls(
                     ctx.request_repaint();
                 }
             }
-            SyncControlEventV2::UserRejected { .. } => {
+            SyncControlEventV2::UserRejected { sync_id } => {
+                if let Some(ref sid) = sync_id {
+                    if !sid.is_empty()
+                        && crate::history_sync::active_v2_sync_id().as_deref()
+                            != Some(sid.as_str())
+                    {
+                        continue;
+                    }
+                }
                 let note = "⚠️ Bạn đã từ chối yêu cầu đồng bộ tin nhắn trên điện thoại".to_string();
-                if crate::history_sync::PHONE_SYNC_V1_REQUESTED
-                    .load(std::sync::atomic::Ordering::Acquire)
+                if sync_id.is_none()
+                    && crate::history_sync::PHONE_SYNC_V1_REQUESTED
+                        .load(std::sync::atomic::Ordering::Acquire)
                 {
                     crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
                 }
@@ -237,10 +255,19 @@ pub(super) async fn handle_mobile_sync_controls(
                     ctx.request_repaint();
                 }
             }
-            SyncControlEventV2::UserCancelled { .. } => {
+            SyncControlEventV2::UserCancelled { sync_id } => {
+                if let Some(ref sid) = sync_id {
+                    if !sid.is_empty()
+                        && crate::history_sync::active_v2_sync_id().as_deref()
+                            != Some(sid.as_str())
+                    {
+                        continue;
+                    }
+                }
                 let note = "Đã hủy đồng bộ tin nhắn trên điện thoại".to_string();
-                if crate::history_sync::PHONE_SYNC_V1_REQUESTED
-                    .load(std::sync::atomic::Ordering::Acquire)
+                if sync_id.is_none()
+                    && crate::history_sync::PHONE_SYNC_V1_REQUESTED
+                        .load(std::sync::atomic::Ordering::Acquire)
                 {
                     crate::history_sync::set_last_mobile_sync_status(Some(note.clone()));
                 }

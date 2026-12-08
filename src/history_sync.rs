@@ -912,14 +912,20 @@ where
                     dispose_sync_v2_session(sync_id, crate::socket::SYNC_DISPOSE_USER_CANCEL).await;
                     return V2SessionWaitOutcome::Cancelled;
                 }
-                if let Some(latest) = SyncSessionRegistry::global().snapshot(sync_id) {
-                    if let SyncSessionStep::Failed(reason) = latest.step {
-                        let diag = format_sync_failure_reason(&reason);
-                        dispose_sync_v2_session(sync_id, crate::socket::SYNC_DISPOSE_ERROR).await;
-                        return V2SessionWaitOutcome::Failed {
-                            reason,
-                            diagnostic: diag,
-                        };
+                match SyncSessionRegistry::global().snapshot(sync_id) {
+                    None => {
+                        return V2SessionWaitOutcome::Cancelled;
+                    }
+                    Some(latest) => {
+                        if let SyncSessionStep::Failed(reason) = latest.step {
+                            let diag = format_sync_failure_reason(&reason);
+                            dispose_sync_v2_session(sync_id, crate::socket::SYNC_DISPOSE_ERROR)
+                                .await;
+                            return V2SessionWaitOutcome::Failed {
+                                reason,
+                                diagnostic: diag,
+                            };
+                        }
                     }
                 }
                 dispose_sync_v2_session(sync_id, crate::socket::SYNC_DISPOSE_SUCCESS).await;
@@ -1827,7 +1833,11 @@ where
     chat::deduplicate_threads(threads, None);
     chat::save_threads_cache_for(&uin_str, threads);
     let after_total: usize = threads.iter().map(|t| t.messages.len()).sum();
-    let phone_added = sync_v2_imported_count();
+    let phone_added = if send_phone_prompt {
+        sync_v2_imported_count()
+    } else {
+        0
+    };
     let cloud_added = db_added;
     let added = (cloud_added + phone_added).max(after_total.saturating_sub(before_total));
     let active_threads = threads.iter().filter(|t| !t.messages.is_empty()).count();
@@ -2751,6 +2761,8 @@ pub(crate) async fn import_sync_v2_meta_for_session(
         .unwrap_or(default_ek);
 
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
+    let origin_uin = uin.clone();
+    let origin_epoch = crate::account_manager::account_epoch();
     let my_name = s
         .login
         .as_ref()
@@ -2800,17 +2812,28 @@ pub(crate) async fn import_sync_v2_meta_for_session(
     })
     .await??;
 
-    store_v2_session(&record.encode_proto());
+    let account_still_active = (origin_uin.is_empty()
+        || crate::account_manager::active_uin() == origin_uin)
+        && crate::account_manager::account_epoch() == origin_epoch;
     if let Some(sid) = sync_id {
-        if !convs.is_empty() {
-            record_discovered_conversations(sid, convs);
-        }
+        let mut published = false;
         let _ = SyncSessionRegistry::global().with_session_mut(sid, |st| {
-            st.set_session_record(record);
-            if imported > 0 {
-                st.record_imported_messages(imported);
+            if !st.step().already_released() {
+                st.set_session_record(record.clone());
+                if imported > 0 {
+                    st.record_imported_messages(imported);
+                }
+                published = true;
             }
         });
+        if published && account_still_active {
+            if !convs.is_empty() {
+                record_discovered_conversations(sid, convs);
+            }
+            store_v2_session(&record.encode_proto());
+        }
+    } else if account_still_active {
+        store_v2_session(&record.encode_proto());
     }
     Ok((meta, imported))
 }
