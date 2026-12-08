@@ -77,7 +77,7 @@ const MEDIA_EXTENSIONS: [&str; 12] = [
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "mp4", "mov", "webm", "mkv", "m4v",
 ];
 
-/// Resolve the configured user download directory path without performing filesystem I/O.
+/// Resolve the configured user download directory path without creating directories.
 /// Trims `configured`; empty values fall back to [`crate::account_manager::os_downloads_dir`].
 pub fn resolve_user_download_dir_path(configured: &str) -> PathBuf {
     let trimmed = configured.trim();
@@ -849,20 +849,22 @@ pub fn windows_explorer_select_arg(path: &str) -> Option<String> {
     normalize_windows_explorer_path(path).map(|clean| format!("/select,\"{clean}\""))
 }
 
-pub fn open_in_file_manager(path: &Path) {
+pub fn try_open_in_file_manager(path: &Path) -> Result<(), String> {
     let _ = std::fs::create_dir_all(path);
     #[cfg(target_os = "windows")]
-    {
+    let res = {
         let target = normalize_windows_explorer_path(&path.to_string_lossy())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
-        let _ = std::process::Command::new("explorer").arg(target).spawn();
-    }
+        std::process::Command::new("explorer").arg(target).spawn()
+    };
     #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(path).spawn();
-    }
+    let res = std::process::Command::new("open").arg(path).spawn();
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-    }
+    let res = std::process::Command::new("xdg-open").arg(path).spawn();
+    res.map(|_| ())
+        .map_err(|e| format!("Không thể mở thư mục ({}): {e}", path.display()))
+}
+
+pub fn open_in_file_manager(path: &Path) {
+    let _ = try_open_in_file_manager(path);
 }

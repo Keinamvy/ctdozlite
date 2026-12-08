@@ -2206,17 +2206,26 @@ impl ZaloGuiApp {
                                                 ui.label(RichText::new("Thư mục lưu file:").color(pal.text_secondary).size(12.2));
                                                 ui.add_space(4.0);
                                                 ui.horizontal(|ui| {
-                                                    let display_dl_dir = crate::storage_manager::resolve_user_download_dir_path(
-                                                        &self.settings.download_dir,
-                                                    )
-                                                    .display()
-                                                    .to_string();
+                                                    static DEFAULT_DL_DIR_LABEL: std::sync::OnceLock<String> =
+                                                        std::sync::OnceLock::new();
+                                                    let trimmed_dl_dir = self.settings.download_dir.trim();
+                                                    let display_dl_dir = if trimmed_dl_dir.is_empty() {
+                                                        DEFAULT_DL_DIR_LABEL
+                                                            .get_or_init(|| {
+                                                                crate::account_manager::os_downloads_dir()
+                                                                    .display()
+                                                                    .to_string()
+                                                            })
+                                                            .as_str()
+                                                    } else {
+                                                        trimmed_dl_dir
+                                                    };
                                                     ui.label(
-                                                        RichText::new(truncate_chars(&display_dl_dir, 36))
+                                                        RichText::new(truncate_chars(display_dl_dir, 36))
                                                             .size(12.0)
                                                             .color(pal.text_muted),
                                                     )
-                                                    .on_hover_text(&display_dl_dir);
+                                                    .on_hover_text(display_dl_dir);
                                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                         if settings_btn_secondary(ui, "Thay đổi", pal).clicked() {
                                                             pick_dl_dir = true;
@@ -5357,8 +5366,10 @@ impl ZaloGuiApp {
             }
         }
         if open_dl_dir {
-            match crate::storage_manager::ensure_user_download_dir(&self.settings.download_dir) {
-                Ok(dir) => crate::storage_manager::open_in_file_manager(&dir),
+            match crate::storage_manager::ensure_user_download_dir(&self.settings.download_dir)
+                .and_then(|dir| crate::storage_manager::try_open_in_file_manager(&dir))
+            {
+                Ok(()) => {}
                 Err(e) => self.show_toast(e),
             }
         }
