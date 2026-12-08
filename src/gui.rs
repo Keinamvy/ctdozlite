@@ -7233,9 +7233,14 @@ fn reveal_in_file_manager(path: &str) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{path}"))
-            .spawn();
+        use std::os::windows::process::CommandExt;
+        if let Some(raw_select) = crate::storage_manager::windows_explorer_select_arg(path) {
+            let _ = std::process::Command::new("explorer")
+                .raw_arg(raw_select)
+                .spawn();
+        } else if let Some(parent) = std::path::Path::new(path).parent() {
+            crate::storage_manager::open_in_file_manager(parent);
+        }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {

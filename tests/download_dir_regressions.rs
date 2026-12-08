@@ -7,7 +7,8 @@ use zalo_rust::chat::resolve_attachment_file_name;
 use zalo_rust::storage_manager::{
     cache_dir_for, copy_file_to_user_download_dir, create_unique_file_atomic,
     ensure_media_category_dir, ensure_user_download_dir, ensure_writable_download_dir,
-    resolve_user_download_dir_path, sanitize_media_file_name, set_storage_root, MediaCategory,
+    resolve_user_download_dir_path, sanitize_media_file_name, set_storage_root,
+    windows_explorer_select_arg, MediaCategory,
 };
 
 struct StorageRootReset;
@@ -211,4 +212,27 @@ fn keeps_internal_storage_cache_separate_when_user_download_dir_changes() {
     assert_eq!(saved.parent(), Some(dl_dir.as_path()));
     assert!(!saved.starts_with(storage_tmp.path()));
     assert!(!internal_videos.join("holiday.mp4").exists());
+}
+
+#[test]
+fn formats_explorer_select_arg_when_path_has_spaces_slashes_or_verbatim_prefix() {
+    assert_eq!(
+        windows_explorer_select_arg(r"D:\Zalo Data\Zalo File\ghi_chú_16h04_27_08 (2).txt")
+            .as_deref(),
+        Some(r#"/select,"D:\Zalo Data\Zalo File\ghi_chú_16h04_27_08 (2).txt""#)
+    );
+    assert_eq!(
+        windows_explorer_select_arg("D:/Zalo Data/Zalo File/report.pdf").as_deref(),
+        Some(r#"/select,"D:\Zalo Data\Zalo File\report.pdf""#)
+    );
+    assert_eq!(
+        windows_explorer_select_arg(r"\\?\D:\Zalo Data\file.txt").as_deref(),
+        Some(r#"/select,"D:\Zalo Data\file.txt""#)
+    );
+}
+
+#[test]
+fn rejects_explorer_select_arg_when_path_empty_or_contains_quote() {
+    assert_eq!(windows_explorer_select_arg("   "), None);
+    assert_eq!(windows_explorer_select_arg(r#"D:\bad"path\a.txt"#), None);
 }

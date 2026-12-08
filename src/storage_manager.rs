@@ -820,11 +820,42 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+pub fn normalize_windows_explorer_path(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('"') || trimmed.contains('\0') {
+        return None;
+    }
+    let replaced = trimmed.replace('/', "\\");
+    let stripped = if let Some(unc) = replaced.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = replaced.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        replaced
+    };
+    let clean = if stripped.len() > 3 {
+        stripped.trim_end_matches('\\').to_string()
+    } else {
+        stripped
+    };
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+pub fn windows_explorer_select_arg(path: &str) -> Option<String> {
+    normalize_windows_explorer_path(path).map(|clean| format!("/select,\"{clean}\""))
+}
+
 pub fn open_in_file_manager(path: &Path) {
     let _ = std::fs::create_dir_all(path);
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer").arg(path).spawn();
+        let target = normalize_windows_explorer_path(&path.to_string_lossy())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let _ = std::process::Command::new("explorer").arg(target).spawn();
     }
     #[cfg(target_os = "macos")]
     {
