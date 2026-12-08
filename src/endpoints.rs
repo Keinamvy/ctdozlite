@@ -21,7 +21,16 @@ pub const SERVICE_MAP_V3: &[(&str, &str)] = &[
     ("zcloud", "https://zcld.chat.zalo.me"),
     ("file", "https://tt-files-wpa.chat.zalo.me"),
     ("voice_call", "https://voicecall-wpa.chat.zalo.me"),
+    ("zwid", ZWID),
+    ("sync_action", SYNC_ACTION),
 ];
+
+/// Host for `/api/znoise` (`cmd 12390`) ID resolution during Sync V2.
+pub const ZWID: &str = "https://zwid.api.zalo.me";
+
+/// Fallback host for `/api/sync_action/media` (`cmd 16213`) when `zpw_service_map_v3.sync_action`
+/// is absent.
+pub const SYNC_ACTION: &str = "https://syncaction-wpa.chat.zalo.me";
 
 /// `zpw_ctrs_new[0]` — conversation control plane.
 pub const CONVERS_CTL: &str = "https://p5-ctl-chat.zaloapp.com";
@@ -62,4 +71,81 @@ pub fn service(key: &str) -> Option<&'static str> {
         .iter()
         .find(|(k, _)| *k == key)
         .map(|(_, v)| *v)
+}
+
+/// Trusted Zalo domain suffixes eligible for authenticated downloads and cookie attachment.
+const TRUSTED_ZALO_SUFFIXES: &[&str] = &["zalo.me", "zdn.vn", "zadn.vn", "zaloapp.com"];
+
+/// Maximum number of validated HTTPS hops allowed for trusted Zalo downloads.
+const MAX_TRUSTED_REDIRECTS: usize = 5;
+
+/// Return whether a normalized lowercase DNS hostname matches a trusted Zalo suffix
+/// (exact match or subdomain boundary).
+fn host_matches_trusted_zalo_suffix(host: &str) -> bool {
+    TRUSTED_ZALO_SUFFIXES.iter().any(|suffix| {
+        host == *suffix
+            || (host.len() > suffix.len() + 1
+                && host.ends_with(suffix)
+                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')
+    })
+}
+
+/// Validate a parsed `reqwest::Url` against the trusted Zalo HTTPS domain allowlist:
+/// requires `https`, `Host::Domain(_)` (rejects IPv4/IPv6 literals), empty userinfo,
+/// default or explicit port 443, and a trusted Zalo host suffix.
+fn is_trusted_zalo_parsed_url(parsed: &reqwest::Url) -> bool {
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !matches!(parsed.port(), None | Some(443))
+    {
+        return false;
+    }
+    let Some(domain) = parsed.domain() else {
+        return false;
+    };
+    let host = domain.to_ascii_lowercase();
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    host_matches_trusted_zalo_suffix(&host)
+}
+
+/// Return whether `url` is a trusted HTTPS Zalo download URL (`*.zalo.me`, `*.zdn.vn`,
+/// `*.zadn.vn`, `*.zaloapp.com`, exact or subdomain) safe for authenticated sync/backup downloads.
+pub fn is_trusted_zalo_download_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    is_trusted_zalo_parsed_url(&parsed)
+}
+
+/// Return whether `url` points to a trusted HTTPS Zalo host eligible to receive session cookies
+/// (`zpw_sek` / `zpw_uin`).
+pub fn is_trusted_zalo_cookie_host(url: &str) -> bool {
+    is_trusted_zalo_download_url(url)
+}
+
+/// Build a `reqwest` redirect policy that only follows HTTPS redirects to trusted Zalo hosts
+/// (capped at `MAX_TRUSTED_REDIRECTS` hops) so 30x redirects cannot leak `zpw_sek` / `zpw_uin`
+/// cookies to non-Zalo hosts or downgrade to plain HTTP.
+pub fn trusted_zalo_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_TRUSTED_REDIRECTS {
+            attempt.error("too many redirects")
+        } else if is_trusted_zalo_parsed_url(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("redirect to untrusted host blocked")
+        }
+    })
+}
+
+/// Build a `reqwest` redirect policy that refuses all 30x redirects.
+pub fn no_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::none()
 }
