@@ -1140,3 +1140,52 @@ fn sync_v2_early_last_idx_502_keeps_session_open_for_trailing_batches() {
     assert_eq!(state.check_timeout_at(t0 + Duration::from_millis(7_600)), None);
     assert_eq!(state.step(), &SyncSessionStep::Fulfilled);
 }
+
+#[test]
+fn sync_v2_missing_is_last_after_metadata_fulfills_after_quiet_window() {
+    let t0 = Instant::now();
+    let mut state = SyncV2SessionState::new(
+        "sync-no-is-last".to_string(),
+        SyncCurveKeyPair::from_private_bytes([0x77_u8; 32]),
+        SyncSessionOptions::default(),
+    );
+    state.mark_requested_at(t0);
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::UserConfirmed {
+            sync_id: Some("sync-no-is-last".to_string()),
+            bypass: true,
+        },
+        t0 + Duration::from_millis(50),
+    ));
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Batch {
+            url: "https://files-wpa.chat.zalo.me/meta".to_string(),
+            sync_id: "sync-no-is-last".to_string(),
+            batch_type: BATCH_TYPE_METADATA_EMBEDDED,
+            idx: Some(0),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(100),
+    ));
+    state.set_session_record(zalo_rust::sync_v2_crypto::Sync2SessionRecord {
+        session_id: [1_u8; 32],
+        session_key: [2_u8; 32],
+        session_aad: 42,
+    });
+    assert!(state.apply_control_event_at(
+        &SyncControlEventV2::SyncV2Batch {
+            url: "https://files-wpa.chat.zalo.me/b1".to_string(),
+            sync_id: "sync-no-is-last".to_string(),
+            batch_type: 1,
+            idx: Some(1),
+            is_last: false,
+        },
+        t0 + Duration::from_millis(200),
+    ));
+    // Still ReceivingBackup before 6s quiet window elapses.
+    assert_eq!(state.check_timeout_at(t0 + Duration::from_millis(5_000)), None);
+    assert_eq!(state.step(), &SyncSessionStep::ReceivingBackup);
+    // Once 6s quiet window passes without isLast, completes cleanly as Fulfilled (no 30s timeout).
+    assert_eq!(state.check_timeout_at(t0 + Duration::from_millis(6_300)), None);
+    assert_eq!(state.step(), &SyncSessionStep::Fulfilled);
+}

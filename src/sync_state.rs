@@ -773,26 +773,34 @@ impl SyncV2SessionState {
         if self.step.is_terminal() {
             return None;
         }
-        let quiet_grace_ms = if self.session_record.is_some()
-            || !self.pending_batches.is_empty()
-            || self.imported_messages > 0
-        {
-            3_000
-        } else {
-            8_000
-        };
-        if self.total_batches.is_some()
-            && self.step == SyncSessionStep::ReceivingBackup
+        if self.step == SyncSessionStep::ReceivingBackup
             && !self.mobile_idle
             && !self.responsed_batch_ids.is_empty()
-            && self.last_activity_at.is_some_and(|t| {
-                now.saturating_duration_since(t) >= Duration::from_millis(quiet_grace_ms)
-            })
         {
-            self.step = SyncSessionStep::Fulfilled;
-            self.batch_timer.clear();
-            self.broadcast_snapshot();
-            return None;
+            let quiet_grace_ms = if self.total_batches.is_some() {
+                if self.session_record.is_some()
+                    || !self.pending_batches.is_empty()
+                    || self.imported_messages > 0
+                {
+                    Some(3_000)
+                } else {
+                    Some(8_000)
+                }
+            } else if self.session_record.is_some() {
+                Some(6_000)
+            } else {
+                None
+            };
+            if let Some(grace_ms) = quiet_grace_ms {
+                if self.last_activity_at.is_some_and(|t| {
+                    now.saturating_duration_since(t) >= Duration::from_millis(grace_ms)
+                }) {
+                    self.step = SyncSessionStep::Fulfilled;
+                    self.batch_timer.clear();
+                    self.broadcast_snapshot();
+                    return None;
+                }
+            }
         }
         let kind = self.batch_timer.expired_kind_at(now)?;
         let reason = kind.failure_reason();
