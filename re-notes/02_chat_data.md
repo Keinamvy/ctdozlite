@@ -56,6 +56,14 @@ That is the **entire** common-param object. Every other param is per-call.
 knows. [U] Schema of the array elements beyond `threadId`/`localMsgId` is not confirmed —
 send `[]` or `{threadId, localMsgId:0}` and inspect.
 
+[O] 2026-12-06, own account, `getChatFromPolling` + `get-last-msgs` merge log
+(`sync_debug.log`): with each group keyed `"<groupId>_1": "1"`, the response for one busy
+group carried a block of messages ending 5 days before the request, not its newest
+messages. Stored history between that block and the newest `getrecentv2` page (1428 rows)
+was skipped on open. [U] Whether a real `localMsgId` (newest id the client holds) makes the
+server answer from there; unverified, so the client still sends `"1"` and drops group
+preview rows older than the stored edge instead (`chat::merge_last_msgs_previews`).
+
 ---
 
 ## 3. Legacy param encryption (`encodeAES`) — confirmed

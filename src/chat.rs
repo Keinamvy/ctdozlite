@@ -8061,6 +8061,8 @@ async fn poll_messages_and_previews(
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
+    // Before any merge, so each group's edge is what SQLite held rather than what this poll added.
+    let anchors = group_poll_anchors(threads);
     // 1. Poll live/offline message queues via `getChatFromPolling` (follow `more == 1` / `resetLastActionId` up to 3 batches)
     for _ in 0..3 {
         let Ok(lp_resp) = get_chat_from_polling(s, state).await else {
@@ -8078,7 +8080,7 @@ async fn poll_messages_and_previews(
     }
     // 2. Poll conversation previews via `get-last-msgs` (both empty map and populated known thread IDs)
     if let Ok(preview_resp) = get_last_msgs(s, &[]).await {
-        merge_previews(threads, &preview_resp);
+        merge_last_msgs_previews(threads, &preview_resp, &anchors);
     }
     let known_ids: Vec<String> = threads
         .iter()
@@ -8093,7 +8095,7 @@ async fn poll_messages_and_previews(
         .collect();
     for chunk in known_ids.chunks(25) {
         if let Ok(preview_resp) = get_last_msgs(s, chunk).await {
-            merge_previews(threads, &preview_resp);
+            merge_last_msgs_previews(threads, &preview_resp, &anchors);
         }
     }
     if preload_group_history {
@@ -10245,6 +10247,97 @@ fn extract_message_thread_id_ext(
         })
         .filter(|s| s != "0" && !s.is_empty())
         .map(|s| (s, is_group))
+    }
+}
+
+/// What a group held before a poll merged anything. Pollers load the newest stored messages
+/// into the list first, so this is the stored edge of the history.
+#[derive(Debug, Clone, Default)]
+pub struct GroupPollAnchor {
+    oldest_ts: i64,
+    ids: std::collections::HashSet<String>,
+}
+
+impl GroupPollAnchor {
+    /// `None` for 1-1 threads and for groups with no messages yet.
+    pub fn of(t: &Thread) -> Option<Self> {
+        if !t.is_group || t.messages.is_empty() {
+            return None;
+        }
+        let mut ids = std::collections::HashSet::new();
+        for m in &t.messages {
+            ids.insert(m.id.clone());
+            if !m.client_message_id.is_empty() {
+                ids.insert(m.client_message_id.clone());
+            }
+        }
+        Some(Self {
+            oldest_ts: t
+                .messages
+                .iter()
+                .map(Self::ts)
+                .filter(|&ts| ts > 0)
+                .min()
+                .unwrap_or(0),
+            ids,
+        })
+    }
+
+    /// Legacy rows may hold seconds; every edge comparison is in milliseconds.
+    fn ts(m: &ChatMessage) -> i64 {
+        crate::clock::normalize_ts_ms(m.ts)
+    }
+
+    fn knows(&self, m: &ChatMessage) -> bool {
+        self.ids.contains(&m.id)
+            || (!m.client_message_id.is_empty() && self.ids.contains(&m.client_message_id))
+    }
+}
+
+/// Anchors for every group in `threads`, taken before a poll merges anything.
+pub fn group_poll_anchors(
+    threads: &[Thread],
+) -> std::collections::HashMap<String, GroupPollAnchor> {
+    threads
+        .iter()
+        .filter_map(|t| Some((t.id.clone(), GroupPollAnchor::of(t)?)))
+        .collect()
+}
+
+/// [`merge_previews`] for a `get-last-msgs` poll that keeps a group's stale block out.
+///
+/// [O] For a group keyed `"1"` the server can answer with a days-old block (2026-12-06: one
+/// ending 5 days back). Merged beside the newest page it hid the stored history in between.
+/// Group history stays reachable from SQLite and the cloud, so rows older than the stored edge
+/// are dropped; 1-1 threads have no cloud history and keep everything.
+pub fn merge_last_msgs_previews(
+    threads: &mut Vec<Thread>,
+    resp: &Value,
+    anchors: &std::collections::HashMap<String, GroupPollAnchor>,
+) {
+    // By id alone (merge_previews may re-stamp a matched row's time): rows already in the
+    // thread, from SQLite or the queue poll, are never dropped here.
+    let before: std::collections::HashMap<String, std::collections::HashSet<String>> = threads
+        .iter()
+        .filter(|t| anchors.contains_key(&t.id))
+        .map(|t| {
+            (
+                t.id.clone(),
+                t.messages.iter().map(|m| m.id.clone()).collect(),
+            )
+        })
+        .collect();
+    merge_previews(threads, resp);
+    for t in threads.iter_mut() {
+        if let (Some(anchor), Some(before)) = (
+            anchors.get(&t.id).filter(|a| a.oldest_ts > 0),
+            before.get(&t.id),
+        ) {
+            t.messages.retain(|m| {
+                let ts = GroupPollAnchor::ts(m);
+                ts <= 0 || ts >= anchor.oldest_ts || anchor.knows(m) || before.contains(&m.id)
+            });
+        }
     }
 }
 
