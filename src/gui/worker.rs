@@ -3222,7 +3222,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             },
                                         ).map_err(|e| e.to_string())?;
                                         let mut threads = Vec::new();
-                                        let refreshed = store.hydrate_threads(&mut threads, crate::store::MessageStore::PRELOAD_MSGS).is_ok();
+                                        let refreshed = store.hydrate_thread_summaries(&mut threads).is_ok();
                                         Ok((report, threads, refreshed))
                                     }).await.unwrap_or_else(|_| Err("Tác vụ nhập kết thúc ngoài dự kiến".into()))
                                 };
@@ -3343,10 +3343,19 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let ava = s.login.as_ref().and_then(|l| if l.avatar.is_empty() { None } else { Some(l.avatar.clone()) });
                                     crate::account_manager::set_active_uin(&uin);
                                     reset_archived_chat_version();
+                                    let cloud_id = s
+                                        .login
+                                        .as_ref()
+                                        .map(|l| l.send2me_id.as_str())
+                                        .unwrap_or_default()
+                                        .to_string();
                                     let mut threads = crate::chat::load_threads_cache_for(&uin);
+                                    for t in &mut threads {
+                                        t.messages = Vec::new();
+                                    }
                                     let db_path = crate::store::db_path_for_account(&uin);
                                     if let Ok(store) = crate::store::MessageStore::open(&db_path) {
-                                        let _ = store.hydrate_threads(&mut threads, 50);
+                                        let _ = store.hydrate_gui_thread_summaries(&mut threads, &cloud_id);
                                     }
                                     // An in-flight poll holds `poll_state` across a request;
                                     // release the session first so it cannot stall behind us.
@@ -4020,11 +4029,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             }
                                                         }
                                                         let db_path = crate::store::db_path_for_account(&uin);
-                                                        crate::store::load_history_into_threads(
-                                                            &db_path,
-                                                            &mut list,
-                                                            crate::store::MessageStore::PRELOAD_MSGS,
-                                                        );
+                                                        hydrate_summary_snapshot(&db_path, &mut list);
                                                         {
                                                             let mut ps = poll_clone.lock().await;
                                                             let _ = crate::chat::poll_new_messages(
@@ -4640,12 +4645,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let uin_cache = uin.clone();
                                 if let Ok(updated_threads) = tokio::task::spawn_blocking(move || {
                                     let mut updated_threads = crate::chat::load_threads_cache_for(&uin_cache);
-                                    crate::store::load_history_into_threads(
-                                        &db_path,
-                                        &mut updated_threads,
-                                        crate::store::MessageStore::PRELOAD_MSGS,
-                                    );
-                                    for synced in synced_threads {
+                                    for mut synced in synced_threads {
+                                        synced.messages = Vec::new();
                                         if let Some(existing) =
                                             updated_threads.iter_mut().find(|x| x.id == synced.id)
                                         {
@@ -4654,6 +4655,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             updated_threads.push(synced);
                                         }
                                     }
+                                    hydrate_summary_snapshot(&db_path, &mut updated_threads);
                                     crate::chat::save_threads_cache_for(&uin_cache, &updated_threads);
                                     updated_threads
                                 })
@@ -7399,11 +7401,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     }
                                                 }
                                                 let db_path = crate::store::db_path_for_account(&uin);
-                                                crate::store::load_history_into_threads(
-                                                    &db_path,
-                                                    &mut list,
-                                                    crate::store::MessageStore::PRELOAD_MSGS,
-                                                );
+                                                hydrate_summary_snapshot(&db_path, &mut list);
                                                 {
                                                     let mut ps = poll_clone.lock().await;
                                                     *ps = crate::chat::PollState::default();
@@ -8238,7 +8236,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let res = tokio::task::spawn_blocking(move || {
                                     let _permit = _vthumb_permit;
                                     let png_bytes = extract_first_video_frame_from_file(&path_for_block)?;
-                                    let dyn_img = image::load_from_memory(&png_bytes).ok()?;
+                                    let dyn_img = decode_bounded_dynamic_image(&png_bytes, Some(image::ImageFormat::Png))?;
                                     let _ = std::fs::write(&cache_for_block, &png_bytes);
                                     Some(dyn_img.to_rgba8())
                                 })
@@ -8784,14 +8782,48 @@ pub(crate) fn target_decode_max_dim(key: &str) -> u32 {
 /// Extract the first video frame via the system `ffmpeg` into a downscaled RGBA thumbnail.
 /// Called on a blocking thread; returns `None` on any failure (no ffmpeg, bad bytes,
 /// decode error) so the caller can keep the fallback card.
-/// Decode an image in memory using `image::load_from_memory` (PNG/JPEG/GIF/WebP/BMP/ICO/TIFF/QOI/PNM),
-/// then extension-hinted `load_from_memory_with_format` (e.g. TGA), falling back to `ffmpeg` pipe
+/// Maximum pixel width or height allowed during inline thumbnail decoding.
+const MAX_DECODE_IMAGE_AXIS: u32 = 8192;
+/// Maximum uncompressed pixel allocation accepted during inline image decoding (`128 MiB`).
+const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Strip retained message vectors from `threads` and refresh summary metadata from SQLite.
+fn hydrate_summary_snapshot(db_path: &str, threads: &mut Vec<Thread>) {
+    for thread in threads.iter_mut() {
+        thread.messages = Vec::new();
+    }
+    if let Ok(store) = crate::store::MessageStore::open(db_path) {
+        let _ = store.hydrate_thread_summaries(threads);
+    }
+}
+
+/// Decode an image from memory under strict dimension and allocation limits.
+fn decode_bounded_dynamic_image(
+    bytes: &[u8],
+    explicit_fmt: Option<image::ImageFormat>,
+) -> Option<image::DynamicImage> {
+    let mut reader = match explicit_fmt {
+        Some(fmt) => image::ImageReader::with_format(std::io::Cursor::new(bytes), fmt),
+        None => image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?,
+    };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_IMAGE_AXIS);
+    limits.max_image_height = Some(MAX_DECODE_IMAGE_AXIS);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
+/// Decode an image in memory using `image::ImageReader` under bounded limits (PNG/JPEG/GIF/WebP/BMP/ICO/TIFF/QOI/PNM),
+/// then extension-hinted format (e.g. TGA), falling back to `ffmpeg` pipe
 /// transcoding (e.g. AVIF/HEIC/JXL) when available.
 fn decode_image_with_fallback(
     bytes: &[u8],
     hint_url_or_path: &str,
 ) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
-    if let Ok(img) = image::load_from_memory(bytes) {
+    if let Some(img) = decode_bounded_dynamic_image(bytes, None) {
         return Some((img, None));
     }
     let clean_hint = hint_url_or_path
@@ -8803,7 +8835,7 @@ fn decode_image_with_fallback(
         .and_then(|e| e.to_str())
     {
         if let Some(fmt) = image::ImageFormat::from_extension(ext) {
-            if let Ok(img) = image::load_from_memory_with_format(bytes, fmt) {
+            if let Some(img) = decode_bounded_dynamic_image(bytes, Some(fmt)) {
                 return Some((img, None));
             }
         }
@@ -8812,7 +8844,7 @@ fn decode_image_with_fallback(
         return None;
     }
     let png_bytes = transcode_pipe_to_png_with_ffmpeg(bytes, None)?;
-    let img = image::load_from_memory(&png_bytes).ok()?;
+    let img = decode_bounded_dynamic_image(&png_bytes, Some(image::ImageFormat::Png))?;
     Some((img, Some(png_bytes)))
 }
 

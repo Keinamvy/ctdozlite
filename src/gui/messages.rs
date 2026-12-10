@@ -2223,7 +2223,8 @@ fn render_location_card(
     let key =
         crate::location::map_preview_cache_key(loc.lat, loc.lon, INLINE_MAP_ZOOM, req_w, req_h);
 
-    if !map_cache.textures.contains_key(&key)
+    if crate::gui::media_fetch_allowed()
+        && !map_cache.textures.contains_key(&key)
         && !map_cache.failed.contains_key(&key)
         && map_cache.loading.insert(key.clone())
     {
@@ -3014,7 +3015,7 @@ pub(super) fn render_message_body(
                     && !sticker_textures.contains_key(&crate::gui::thumb_cache_key(th))
             })
             .unwrap_or(false);
-    if needs_meta_enrich {
+    if needs_meta_enrich && crate::gui::media_fetch_allowed() {
         let meta_key = format!("linkmeta_{}", crate::crypto::md5_hex(&url));
         if loading_stickers.insert(meta_key) {
             if let Some(tx) = WORKER_TX.get() {
@@ -4403,7 +4404,8 @@ fn render_video_card(
     }
     if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
         let key = video_thumb_key(url);
-        if !sticker_textures.contains_key(&key)
+        if crate::gui::media_fetch_allowed()
+            && !sticker_textures.contains_key(&key)
             && !failed_stickers.contains_key(&key)
             && loading_stickers.insert(key.clone())
         {

@@ -2460,6 +2460,16 @@ impl MessageStore {
         Ok(())
     }
 
+    /// Count distinct threads that have at least one stored message in SQLite.
+    pub fn count_threads_with_messages(&self) -> usize {
+        self.conn
+            .query_row("SELECT COUNT(DISTINCT thread_id) FROM messages", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|n| n.max(0) as usize)
+            .unwrap_or(0)
+    }
+
     /// Populate sidebar fields without parsing raw JSON or loading message bodies.
     pub fn hydrate_thread_summaries(&self, threads: &mut Vec<Thread>) -> Result<()> {
         use rusqlite::OptionalExtension;
@@ -3422,7 +3432,12 @@ fn persist_threads_inner(
 ) -> Result<usize> {
     let mut new_count = 0;
     for t in threads {
-        let last_ts = t.messages.iter().map(|m| m.ts).max().unwrap_or(0);
+        let last_ts = t
+            .messages
+            .iter()
+            .map(|m| m.ts)
+            .max()
+            .unwrap_or(t.presentation.last_message_ts);
         let st = StoredThread {
             thread_id: t.id.clone(),
             name: t.name.clone(),
@@ -3459,6 +3474,22 @@ pub fn load_history_into_threads(path: &str, threads: &mut Vec<Thread>, limit_pe
     if let Ok(store) = MessageStore::open(path) {
         let _ = store.hydrate_threads(threads, limit_per_thread);
     }
+}
+
+/// Read only the 16-byte magic header to avoid loading large `.db` files into RAM.
+fn is_sqlite_file_header(path: &std::path::Path) -> Result<bool> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut header = [0u8; 16];
+    let mut read_len = 0;
+    while read_len < header.len() {
+        let n = file.read(&mut header[read_len..])?;
+        if n == 0 {
+            break;
+        }
+        read_len += n;
+    }
+    Ok(header[..read_len].starts_with(b"SQLite format 3"))
 }
 
 /// Summary returned after migrating/importing history from an external file or directory (#9).
@@ -3525,8 +3556,7 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
                 }
             }
         }
-        let bytes = std::fs::read(&file_path)?;
-        if bytes.starts_with(b"SQLite format 3") {
+        if is_sqlite_file_header(&file_path)? {
             let src_store = MessageStore::open(file_path.to_string_lossy().as_ref())?;
             let src_threads = src_store.all_threads().unwrap_or_default();
             dst.conn.execute_batch("BEGIN")?;
@@ -3573,7 +3603,7 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
                             .file_name()
                             .unwrap_or_default()
                             .to_string_lossy()
-                            .into(),
+                            .to_string(),
                     );
                 }
                 Err(e) => {
@@ -3581,7 +3611,10 @@ pub fn import_history_from_path(src: &std::path::Path, dst_db_path: &str) -> Res
                     return Err(e);
                 }
             }
-        } else if let Ok(text) = std::str::from_utf8(&bytes) {
+            continue;
+        }
+        let bytes = std::fs::read(&file_path)?;
+        if let Ok(text) = std::str::from_utf8(&bytes) {
             if let Ok(threads) = serde_json::from_str::<Vec<Thread>>(text) {
                 let added = persist_threads(&mut dst, &threads)?;
                 report.threads_imported += threads.len();

@@ -728,7 +728,7 @@ fn paint_single_circle_avatar(
             );
             return;
         }
-        if loading.insert(key.clone()) {
+        if crate::gui::media_fetch_allowed() && loading.insert(key.clone()) {
             if let Some(tx) = WORKER_TX.get() {
                 let cache_dir = crate::account_manager::media_cache_dir();
                 let legacy_cache = cache_dir.join(format!("ava_{hash}.png"));

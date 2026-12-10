@@ -1473,6 +1473,7 @@ impl ZaloGuiApp {
                     self.threads.iter().take(64).for_each(|t| {
                         t.id.hash(&mut h);
                         t.preview.hash(&mut h);
+                        t.presentation.last_message_ts.hash(&mut h);
                         t.messages.len().hash(&mut h);
                     });
                     if let Some(t) = self.threads.get(self.selected_thread_index) {
@@ -1591,12 +1592,14 @@ impl ZaloGuiApp {
                             .messages
                             .last()
                             .map(|m| normalize_ts_ms(m.ts))
-                            .unwrap_or(0);
+                            .unwrap_or(0)
+                            .max(normalize_ts_ms(ta.presentation.last_message_ts));
                         let ts_b = tb
                             .messages
                             .last()
                             .map(|m| normalize_ts_ms(m.ts))
-                            .unwrap_or(0);
+                            .unwrap_or(0)
+                            .max(normalize_ts_ms(tb.presentation.last_message_ts));
                         ts_b.cmp(&ts_a)
                     });
 
@@ -7173,37 +7176,74 @@ impl ZaloGuiApp {
                     }
                     let render_limit = self.chat_render_window.1;
                     let mut widen_window = false;
-                    // Group sender -> avatar and display name map, built once per frame
-                    let (member_avatar_by_key, member_name_by_uid): (HashMap<String, String>, HashMap<String, String>) = if is_group {
-                        let mut avas = HashMap::new();
-                        let mut names = HashMap::new();
-                        for th in self.threads.iter().filter(|th| !th.is_group) {
-                            if let Some(ref ava) = th.avatar {
-                                if !ava.is_empty() {
-                                    avas.insert(th.id.clone(), ava.clone());
-                                    avas.insert(th.name.clone(), ava.clone());
+                    let member_maps: Option<std::sync::Arc<(HashMap<String, String>, HashMap<String, String>)>> = if is_group {
+                        let members_len = self
+                            .group_members_map
+                            .get(&thread_id)
+                            .or_else(|| {
+                                self.threads
+                                    .get(self.selected_thread_index)
+                                    .map(|t| &t.presentation.members)
+                            })
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        if let Some(cached) = self
+                            .group_member_render_cache
+                            .as_ref()
+                            .filter(|(cid, t_len, m_len, _)| {
+                                cid == &thread_id
+                                    && *t_len == self.threads.len()
+                                    && *m_len == members_len
+                            })
+                            .map(|(_, _, _, maps)| std::sync::Arc::clone(maps))
+                        {
+                            Some(cached)
+                        } else {
+                            let mut avas = HashMap::new();
+                            let mut names = HashMap::new();
+                            for th in self.threads.iter().filter(|th| !th.is_group) {
+                                if let Some(ref ava) = th.avatar {
+                                    if !ava.is_empty() {
+                                        avas.insert(th.id.clone(), ava.clone());
+                                        avas.insert(th.name.clone(), ava.clone());
+                                    }
+                                }
+                                names.insert(th.id.clone(), th.name.clone());
+                            }
+                            let empty_vec = Vec::new();
+                            let members = self.group_members_map.get(&thread_id).unwrap_or_else(|| {
+                                self.threads
+                                    .get(self.selected_thread_index)
+                                    .map(|t| &t.presentation.members)
+                                    .unwrap_or(&empty_vec)
+                            });
+                            for m in members {
+                                if let Some(ref ava) = m.avatar {
+                                    if !ava.is_empty() {
+                                        avas.insert(m.id.clone(), ava.clone());
+                                        avas.insert(m.name.clone(), ava.clone());
+                                    }
+                                }
+                                if !m.name.is_empty() {
+                                    names.insert(m.id.clone(), m.name.clone());
                                 }
                             }
-                            names.insert(th.id.clone(), th.name.clone());
+                            let built = std::sync::Arc::new((avas, names));
+                            self.group_member_render_cache = Some((
+                                thread_id.clone(),
+                                self.threads.len(),
+                                members_len,
+                                std::sync::Arc::clone(&built),
+                            ));
+                            Some(built)
                         }
-                        let empty_vec = Vec::new();
-                        let members = self.group_members_map.get(&thread_id).unwrap_or_else(|| {
-                            self.threads.get(self.selected_thread_index).map(|t| &t.presentation.members).unwrap_or(&empty_vec)
-                        });
-                        for m in members {
-                            if let Some(ref ava) = m.avatar {
-                                if !ava.is_empty() {
-                                    avas.insert(m.id.clone(), ava.clone());
-                                    avas.insert(m.name.clone(), ava.clone());
-                                }
-                            }
-                            if !m.name.is_empty() {
-                                names.insert(m.id.clone(), m.name.clone());
-                            }
-                        }
-                        (avas, names)
                     } else {
-                        (HashMap::new(), HashMap::new())
+                        None
+                    };
+                    let empty_member_map: HashMap<String, String> = HashMap::new();
+                    let (member_avatar_by_key, member_name_by_uid) = match member_maps.as_ref() {
+                        Some(maps) => (&maps.0, &maps.1),
+                        None => (&empty_member_map, &empty_member_map),
                     };
                     let approx_chars_per_line = ((ui.available_width() - 120.0).max(80.0) / 7.5).max(12.0) as usize;
                     let composer_lines = self
@@ -7468,6 +7508,15 @@ impl ZaloGuiApp {
                                                     ui.add_space(10.0);
                                                 }
 
+                                                let row_clip = ui.clip_rect().expand2(Vec2::new(0.0, 420.0));
+                                                let row_top = ui.cursor().min.y;
+                                                let approx_row_rect = egui::Rect::from_min_max(
+                                                    Pos2::new(ui.clip_rect().left(), row_top),
+                                                    Pos2::new(ui.clip_rect().right(), row_top + 360.0),
+                                                );
+                                                let _media_fetch_scope = crate::gui::MediaFetchScope::set(
+                                                    !force_snap && row_clip.intersects(approx_row_rect),
+                                                );
                                                 let row = ui.scope(|ui| {
                                                     if is_system_notice_message(msg) {
                                                         render_system_notice_pill(ui, msg, pal);
@@ -7478,7 +7527,7 @@ impl ZaloGuiApp {
                                                                 question,
                                                                 self.polls.get(poll_id),
                                                                 &self.user_uin,
-                                                                &member_name_by_uid,
+                                                                member_name_by_uid,
                                                                 pal,
                                                                 vanish_now_ms,
                                                             ) {

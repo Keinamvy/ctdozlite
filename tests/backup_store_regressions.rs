@@ -267,3 +267,78 @@ fn persisting_restored_file_keeps_its_kind_even_with_a_generic_snapshot() {
         "chat.file"
     );
 }
+
+#[test]
+fn count_threads_with_messages_and_summary_persist_preserve_last_ts() {
+    let mut store = MessageStore::open(":memory:").unwrap();
+    assert_eq!(store.count_threads_with_messages(), 0);
+    store.upsert_message(&message("m1", "thread-a")).unwrap();
+    store.upsert_message(&message("m2", "thread-a")).unwrap();
+    store.upsert_message(&message("m3", "thread-b")).unwrap();
+    assert_eq!(store.count_threads_with_messages(), 2);
+
+    let mut summary_only = Thread {
+        id: "thread-c".into(),
+        name: "Summary C".into(),
+        ..Default::default()
+    };
+    summary_only.presentation.last_message_ts = 1_793_425_999_000;
+    persist_threads(&mut store, &[summary_only]).unwrap();
+    let stored = store
+        .all_threads()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.thread_id == "thread-c")
+        .unwrap();
+    assert_eq!(stored.last_ts, 1_793_425_999_000);
+}
+
+#[test]
+fn import_history_from_path_reads_sqlite_and_json_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_db = dir.path().join("src_hist.db");
+    let dst_db = dir.path().join("dst_hist.db");
+    let json_path = dir.path().join("threads_cache.json");
+
+    {
+        let mut src = MessageStore::open(src_db.to_str().unwrap()).unwrap();
+        src.upsert_thread(&StoredThread {
+            thread_id: "t-sql".into(),
+            name: "SQLite Thread".into(),
+            is_group: false,
+            last_ts: 1_793_425_680_000,
+            ..Default::default()
+        })
+        .unwrap();
+        src.upsert_message(&message("m-sql", "t-sql")).unwrap();
+    }
+    let json_threads = vec![Thread {
+        id: "t-json".into(),
+        name: "JSON Thread".into(),
+        messages: vec![ChatMessage {
+            id: "m-json".into(),
+            text: "Hello JSON".into(),
+            ts: 1_793_425_700_000,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    std::fs::write(&json_path, serde_json::to_string(&json_threads).unwrap()).unwrap();
+
+    let rep_sql = zalo_rust::store::import_history_from_path(
+        &src_db,
+        dst_db.to_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rep_sql.messages_imported, 1);
+
+    let rep_json = zalo_rust::store::import_history_from_path(
+        &json_path,
+        dst_db.to_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rep_json.messages_imported, 1);
+
+    let dst = MessageStore::open(dst_db.to_str().unwrap()).unwrap();
+    assert_eq!(dst.count_threads_with_messages(), 2);
+}

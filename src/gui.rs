@@ -2638,6 +2638,15 @@ pub struct ZaloGuiApp {
     pub(super) archived_ui_rev: u64,
     /// Optimistic toggle state for `split_priority_inbox` with separate server-confirmed baseline.
     pub(super) split_priority_state: crate::chat::SplitPriorityOptimisticState,
+    /// Ordered LRU of recently opened thread IDs whose full message slices remain in RAM.
+    pub(super) recent_message_threads: VecDeque<String>,
+    /// Cached group sender avatar/name lookup maps reused across frames.
+    pub(super) group_member_render_cache: Option<(
+        String,
+        usize,
+        usize,
+        std::sync::Arc<(HashMap<String, String>, HashMap<String, String>)>,
+    )>,
 }
 
 #[derive(Clone, Debug)]
@@ -3079,6 +3088,8 @@ impl ZaloGuiApp {
             archived_state: crate::chat::ArchivedMembershipState::default(),
             archived_ui_rev: 0,
             split_priority_state: crate::chat::SplitPriorityOptimisticState::default(),
+            recent_message_threads: VecDeque::new(),
+            group_member_render_cache: None,
         };
         let mut app = app;
         let _ = app.reload_custom_sticker_packs();
@@ -3512,13 +3523,43 @@ pub(super) fn format_call_camera_label<'a>(
     }
 }
 
+/// Maximum number of recently visited threads allowed to keep full message slices in RAM.
+const MAX_RESIDENT_MESSAGE_THREADS: usize = 2;
+
+thread_local! {
+    static MEDIA_FETCH_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Returns whether the current UI render scope should enqueue new background media fetches.
+pub(crate) fn media_fetch_allowed() -> bool {
+    MEDIA_FETCH_ALLOWED.with(std::cell::Cell::get)
+}
+
+/// RAII scope guard that temporarily enables or disables background media fetch queuing.
+pub(crate) struct MediaFetchScope(bool);
+
+impl MediaFetchScope {
+    /// Set `MEDIA_FETCH_ALLOWED` for the lifetime of this guard, restoring the previous flag on drop.
+    pub(crate) fn set(allowed: bool) -> Self {
+        let prev = MEDIA_FETCH_ALLOWED.with(|cell| cell.replace(allowed));
+        Self(prev)
+    }
+}
+
+impl Drop for MediaFetchScope {
+    fn drop(&mut self) {
+        MEDIA_FETCH_ALLOWED.with(|cell| cell.set(self.0));
+    }
+}
+
 fn enqueue_fetch_cmd(
     loading_stickers: &mut HashSet<String>,
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
     key: String,
     cmd: WorkerCmd,
 ) {
-    if loading_stickers.contains(&key)
+    if !media_fetch_allowed()
+        || loading_stickers.contains(&key)
         || !can_attempt_sticker_fetch(failed_stickers, &key, std::time::Instant::now())
     {
         return;
@@ -3955,7 +3996,47 @@ impl ZaloGuiApp {
         self.load_draft_for(&new_tid);
         self.filter_starred_only = false;
         self.force_scroll_to_bottom = true;
-        self.chat_render_window = (new_tid, CHAT_RENDER_STEP);
+        self.chat_render_window = (new_tid.clone(), CHAT_RENDER_STEP);
+        self.record_active_thread_and_trim_inactive(&new_tid);
+    }
+
+    /// Record `active_tid` as most recently used and free message vectors on older inactive threads.
+    fn record_active_thread_and_trim_inactive(&mut self, active_tid: &str) {
+        if active_tid.is_empty() {
+            return;
+        }
+        self.recent_message_threads.retain(|id| id != active_tid);
+        self.recent_message_threads.push_back(active_tid.to_owned());
+        while self.recent_message_threads.len() > MAX_RESIDENT_MESSAGE_THREADS {
+            let Some(evicted_tid) = self.recent_message_threads.pop_front() else {
+                break;
+            };
+            if evicted_tid == active_tid {
+                continue;
+            }
+            if let Some(t) = self.threads.iter_mut().find(|t| t.id == evicted_tid) {
+                if t.messages.iter().any(|m| {
+                    matches!(
+                        m.delivery,
+                        crate::message_model::DeliveryState::Pending
+                            | crate::message_model::DeliveryState::Failed
+                    )
+                }) {
+                    t.messages.retain(|m| {
+                        matches!(
+                            m.delivery,
+                            crate::message_model::DeliveryState::Pending
+                                | crate::message_model::DeliveryState::Failed
+                        )
+                    });
+                    t.messages.shrink_to_fit();
+                } else {
+                    t.messages = Vec::new();
+                }
+            }
+            self.hydrated_threads.remove(&evicted_tid);
+            self.history_reached_start.remove(&evicted_tid);
+        }
     }
 
     pub(super) fn load_selected_local_history(&mut self) {
@@ -4523,6 +4604,8 @@ impl ZaloGuiApp {
         self.script_list_cache.clear();
         self.script_editing_id = None;
         self.script_output.clear();
+        self.recent_message_threads.clear();
+        self.group_member_render_cache = None;
         self.group_note_loading.clear();
         self.group_note_load_error.clear();
         self.group_stats_loading.clear();
@@ -4591,14 +4674,7 @@ impl ZaloGuiApp {
 
     /// Uploads a decoded image to GPU memory and protects it in `last_frame_textures` until rendered.
     fn upload_decoded_texture(&mut self, ctx: &egui::Context, key: String, image: egui::ColorImage) {
-        let options = if is_call_texture_key(&key) {
-            TextureOptions::LINEAR
-        } else {
-            TextureOptions {
-                mipmap_mode: Some(egui::TextureFilter::Linear),
-                ..TextureOptions::LINEAR
-            }
-        };
+        let options = TextureOptions::LINEAR;
         let bytes = (image.size[0] as u64)
             .saturating_mul(image.size[1] as u64)
             .saturating_mul(4);
@@ -4654,6 +4730,7 @@ impl ZaloGuiApp {
                 continue;
             }
             let startup_summaries = matches!(&event, GuiEvent::StartupThreadsLoaded { .. });
+            let sync_summaries = matches!(&event, GuiEvent::SyncThreadsUpdated { .. });
             let live_delivery = matches!(&event, GuiEvent::LiveThreadsUpdated(_));
             let is_history_delivery = matches!(&event, GuiEvent::HistoryThreadsLoaded { .. });
             if let GuiEvent::HistoryThreadsLoaded { account_uin, .. } = &event {
@@ -4859,6 +4936,12 @@ impl ZaloGuiApp {
                     if let Some(page) = thread {
                         ensure_cjk_font(ctx, thread_texts(std::slice::from_ref(&page)));
                         crate::chat::merge_thread_into(selected, page, true);
+                        let active_tid = self
+                            .threads
+                            .get(self.selected_thread_index)
+                            .map(|t| t.id.clone())
+                            .unwrap_or_default();
+                        self.record_active_thread_and_trim_inactive(&active_tid);
                     } else {
                         self.local_history_failed = true;
                         self.show_toast(
@@ -5342,7 +5425,8 @@ impl ZaloGuiApp {
                             }
                         }
                         self.refresh_vanish_watch();
-                        if !is_history_delivery && !startup_summaries {
+                        self.group_member_render_cache = None;
+                        if !is_history_delivery && !startup_summaries && !sync_summaries {
                             self.persist_threads_async();
                         }
                         // Script on_message/on_keyword: gate rẻ theo DB rồi chạy trên RAM snapshot.
@@ -5488,6 +5572,8 @@ impl ZaloGuiApp {
                     self.hydrating_threads.clear();
                     self.local_history_request = None;
                     self.local_history_failed = false;
+                    self.recent_message_threads.clear();
+                    self.group_member_render_cache = None;
                     self.vanish_user_disabled.clear();
                     // Group Workspace cache theo tài khoản cũ → xoá để nạp lại từ DB mới.
                     self.group_note_drafts.clear();
@@ -6442,6 +6528,7 @@ impl ZaloGuiApp {
                         t.presentation.member_count = Some(members.len() as u64);
                     }
                     self.group_members_map.insert(group_id, members);
+                    self.group_member_render_cache = None;
                 }
                 GuiEvent::FriendStatusChecked {
                     user_id,
@@ -6788,6 +6875,7 @@ impl ZaloGuiApp {
                         self.history_reached_start.clear();
                         self.hydrated_threads.clear();
                         self.hydrating_threads.clear();
+                        self.local_history_request = None;
                     }
                     let mut msg = if !cancelled && added == 0 && errors.is_empty() {
                         let total_have: usize = self
@@ -7129,6 +7217,9 @@ impl ZaloGuiApp {
                         self.history_reached_start.clear();
                         self.hydrated_threads.clear();
                         self.hydrating_threads.clear();
+                        self.local_history_request = None;
+                        self.recent_message_threads.clear();
+                        self.group_member_render_cache = None;
                     }
                     if !threads.is_empty() {
                         for nt in threads {

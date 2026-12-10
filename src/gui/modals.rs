@@ -5569,50 +5569,14 @@ impl ZaloGuiApp {
 
         if pick_migrate_file {
             if let Some(src_path) = super::attachments::pick_single_file() {
-                let db_path = crate::store::db_path_for_account(&self.user_uin);
-                match crate::store::import_history_from_path(&src_path, &db_path) {
-                    Ok(summary) => {
-                        let t_cnt = summary.threads_imported;
-                        let m_cnt = summary.messages_imported;
-                        crate::store::load_history_into_threads(
-                            &db_path,
-                            &mut self.threads,
-                            crate::store::MessageStore::PRELOAD_MSGS,
-                        );
-                        self.persist_threads_async();
-                        self.show_toast(format!(
-                            "✅ Đã nhập {m_cnt} tin nhắn từ {t_cnt} hội thoại vào {db_path}"
-                        ));
-                    }
-                    Err(e) => {
-                        self.show_toast(format!("⚠️ Lỗi nhập lịch sử: {e}"));
-                    }
-                }
+                self.finish_local_history_import(&src_path);
             }
         }
 
         if pick_migrate_dir {
             match pick_native_folder_dialog_result("Chọn thư mục dữ liệu Zalo để nhập") {
                 FolderPick::Picked(src_dir) => {
-                    let db_path = crate::store::db_path_for_account(&self.user_uin);
-                    match crate::store::import_history_from_path(&src_dir, &db_path) {
-                        Ok(summary) => {
-                            let t_cnt = summary.threads_imported;
-                            let m_cnt = summary.messages_imported;
-                            crate::store::load_history_into_threads(
-                                &db_path,
-                                &mut self.threads,
-                                crate::store::MessageStore::PRELOAD_MSGS,
-                            );
-                            self.persist_threads_async();
-                            self.show_toast(format!(
-                                "✅ Đã nhập {m_cnt} tin nhắn từ {t_cnt} hội thoại vào {db_path}"
-                            ));
-                        }
-                        Err(e) => {
-                            self.show_toast(format!("⚠️ Lỗi nhập lịch sử: {e}"));
-                        }
-                    }
+                    self.finish_local_history_import(&src_dir);
                 }
                 FolderPick::LaunchFailed(e) => self.show_toast(format!("⚠️ {e}")),
                 FolderPick::Cancelled => {}
@@ -5662,6 +5626,37 @@ impl ZaloGuiApp {
         }
         if !self.settings_modal_open || self.settings_tab != SettingsTab::Privacy {
             self.app_lock_ui.reset_settings_drafts();
+        }
+    }
+
+    /// Import an external history DB or JSON file and refresh thread summaries without
+    /// retaining full message vectors for unopened conversations in RAM.
+    fn finish_local_history_import(&mut self, src_path: &std::path::Path) {
+        let db_path = crate::store::db_path_for_account(&self.user_uin);
+        match crate::store::import_history_from_path(src_path, &db_path) {
+            Ok(summary) => {
+                let t_cnt = summary.threads_imported;
+                let m_cnt = summary.messages_imported;
+                for thread in &mut self.threads {
+                    thread.messages = Vec::new();
+                }
+                if let Ok(store) = crate::store::MessageStore::open(&db_path) {
+                    let _ = store.hydrate_thread_summaries(&mut self.threads);
+                }
+                self.local_history_request = None;
+                self.local_history_failed = false;
+                self.hydrated_threads.clear();
+                self.history_reached_start.clear();
+                self.recent_message_threads.clear();
+                self.group_member_render_cache = None;
+                self.persist_threads_async();
+                self.show_toast(format!(
+                    "✅ Đã nhập {m_cnt} tin nhắn từ {t_cnt} hội thoại vào {db_path}"
+                ));
+            }
+            Err(e) => {
+                self.show_toast(format!("⚠️ Lỗi nhập lịch sử: {e}"));
+            }
         }
     }
 

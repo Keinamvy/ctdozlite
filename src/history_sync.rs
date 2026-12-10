@@ -1815,14 +1815,16 @@ where
     let mut snapshot = threads.clone();
     let db_path_clone = db_path.clone();
     let uin_for_cache = uin_str.clone();
-    let (db_added, hydrated_threads) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<Thread>)> {
+    let (db_added, active_threads, hydrated_threads) = tokio::task::spawn_blocking(move || -> Result<(usize, usize, Vec<Thread>)> {
         let mut st = MessageStore::open(&db_path_clone)?;
         let n = store::persist_threads(&mut st, &snapshot)?;
-        // Hydrate ngược từ SQLite để nạp toàn bộ tin nhắn 1-1 & nhóm vừa giải mã
-        // từ Sync V2/V1 trước khi ghi `accounts/<uin>_threads.json`.
-        let _ = st.hydrate_threads(&mut snapshot, 100);
+        for t in &mut snapshot {
+            t.messages = Vec::new();
+        }
+        let _ = st.hydrate_thread_summaries(&mut snapshot);
+        let active_threads = st.count_threads_with_messages();
         chat::save_threads_cache_for(&uin_for_cache, &snapshot);
-        Ok((n, snapshot))
+        Ok((n, active_threads, snapshot))
     })
     .await??;
     *threads = hydrated_threads;
@@ -1832,7 +1834,6 @@ where
     let phone_added = committed_phone_imports_for_run(send_phone_prompt);
     let cloud_added = db_added;
     let added = cloud_added + phone_added;
-    let active_threads = threads.iter().filter(|t| !t.messages.is_empty()).count();
     let final_msg = if !warnings.is_empty() {
         format!(
             "⚠️ Đồng bộ chưa đầy đủ: +{added} tin nhắn ({active_threads} hội thoại), {} cảnh báo (vd. {})",
@@ -2534,7 +2535,10 @@ pub async fn import_mobile_backup_container_with_checksum(
             }
         };
 
-        let _ = store.hydrate_threads(&mut cached_threads, 50);
+        for t in &mut cached_threads {
+            t.messages = Vec::new();
+        }
+        let _ = store.hydrate_thread_summaries(&mut cached_threads);
         crate::chat::save_threads_cache_for(&uin, &cached_threads);
         Ok(total_imported)
     })
@@ -3588,7 +3592,10 @@ fn decode_and_persist_sync_v2_plaintexts_blocking(
     } else {
         store.upsert_sync_batch(&stored_threads, &all_messages)?
     };
-    let _ = store.hydrate_threads(&mut cached_threads, 50);
+    for t in &mut cached_threads {
+        t.messages = Vec::new();
+    }
+    let _ = store.hydrate_thread_summaries(&mut cached_threads);
     chat::save_threads_cache_for(uin, &cached_threads);
     Ok((imported, Vec::new()))
 }
